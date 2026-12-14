@@ -2,6 +2,9 @@
 src/**
 typings/**
 
+# Database migrations and tests for the telemetry backend (never shipped)
+supabase/**
+
 # Build tooling
 tsconfig.json
 esbuild.js
