@@ -74,6 +74,13 @@ These are scripted. They need an empty staging project, never production:
 
 `node supabase/tests/staging_api_check.mjs --build-only` checks the legacy collector bundle without any network access.
 
+**Staging result (15 December 2026): passed** on a temporary Supabase project (PostgreSQL 17.12, us-east-2), using the legacy anon key that released clients ship with:
+
+- Baseline replica: pre-migration checks all `ok`. Both migrations applied; post-migration checks all `ok` (15 of 15). Security advisor: no findings.
+- API checks: 8 of 8 passed. The real v0.15.0 collector's legacy batch was accepted, the output panel was never shown and nothing was left queued across three flushes. A 0.16.5 batch of 20 returned 201. `created_at` (also `null`), `return=representation` and anon reads were refused with 42501, and an unknown event with 23514.
+- Stored rows: 6 of 6 checks `ok`. The legacy error row holds only `error_context`; `created_at` is the server time.
+- Rollback of both migrations on Supabase restored the baseline grants, defaults and triggers, with the stored rows kept.
+
 ## Database permissions after migration 1
 
 | Role | Before | After |
