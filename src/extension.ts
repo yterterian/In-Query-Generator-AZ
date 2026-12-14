@@ -1,14 +1,24 @@
 import * as vscode from 'vscode';
-import { SupabaseTelemetryCollector } from './telemetry/supabase-telemetry';
+import { isTelemetryEnabled, SupabaseTelemetryCollector } from './telemetry/supabase-telemetry';
 import { bucketSqlDialectFamily, generateUuidV7 } from './telemetry/privacy';
 import {
     detectTableData,
     prepareClipboardValuesForColumnPaste,
     prepareClipboardValuesForDirectPaste
 } from './inputPreparation';
-import { parseText as pureParseText, parseSqlInClauseValues, DataTypeMode } from './pure';
+import {
+    parseText as pureParseText,
+    parseSqlInClauseLiterals,
+    parseSqlInClauseValues,
+    DataTypeMode,
+    identifierQuoteStyleForDialect,
+    isSafeSqlIdentifier,
+    SqlClauseParseError,
+    toSafeSqlIdentifier
+} from './pure';
 import {
     applyClauseNullSafety,
+    formatSqlLiteralsForStatement,
     formatValueWithConfig,
     getDataTypeModeFromConfig,
     generateStatement,
@@ -25,7 +35,7 @@ import {
     recordSessionSqlGeneration,
     SessionTelemetryState
 } from './commandEffects';
-import { sendPendingSessionSummaries, persistSessionSummary } from './telemetry/sessionSummary';
+import { clearPendingSessionSummaries, sendPendingSessionSummaries, persistSessionSummary } from './telemetry/sessionSummary';
 import { showKeybindingScopeNoticeOnce } from './migrationNotices';
 import { trackUsageAndPromptRating } from './ratingPrompt';
 import { createStatusBarItem, updateStatusBarItem } from './statusBarManager';
@@ -36,13 +46,55 @@ let statusBarItem: vscode.StatusBarItem;
 let extensionContext: vscode.ExtensionContext | undefined;
 const EXTENSION_ID = 'YakovT.sql-in-query-statement-generator';
 
-function recordExtensionError(error: unknown, context: string): void {
-    if (sessionTelemetry) {
-        sessionTelemetry.error_count += 1;
+function isSqlClauseParseError(error: unknown): error is SqlClauseParseError {
+    return error instanceof SqlClauseParseError;
+}
+
+/** Explains a rejected IN clause. Nothing has been written at this point, so the editor and clipboard are unchanged. */
+function showSqlClauseParseWarning(where: 'Clipboard' | 'Selection', error: SqlClauseParseError): void {
+    vscode.window.showWarningMessage(
+        `${where} looks like an SQL IN/NOT IN clause that can't be rebuilt. ${error.message} `
+        + 'Only quoted strings, numbers and NULL in a single IN (...) list are supported. Nothing was changed.'
+    );
+}
+
+/** Session counters, or undefined while telemetry is off so nothing is collected or persisted. */
+function activeSessionTelemetry(): SessionTelemetryState | undefined {
+    return isTelemetryEnabled() ? sessionTelemetry : undefined;
+}
+
+function createSessionTelemetry(): SessionTelemetryState {
+    return {
+        session_id: generateUuidV7(),
+        start_time: new Date().toISOString(),
+        total_sql_generations: 0,
+        by_command: {},
+        by_clause_type: {},
+        deduped_count: 0,
+        duplicates_removed_total: 0,
+        error_count: 0
+    };
+}
+
+/** On opt-out, drop everything not yet sent: queued events, stored summaries and this session's counters. */
+async function handleTelemetryPreferenceChange(context: vscode.ExtensionContext): Promise<void> {
+    if (isTelemetryEnabled()) {
+        return;
     }
 
-    if (extensionContext && sessionTelemetry) {
-        void persistSessionSummary(extensionContext, sessionTelemetry);
+    telemetryCollector?.clearQueue();
+    sessionTelemetry = createSessionTelemetry();
+    await clearPendingSessionSummaries(context);
+}
+
+function recordExtensionError(error: unknown, context: string): void {
+    const session = activeSessionTelemetry();
+    if (session) {
+        session.error_count += 1;
+    }
+
+    if (extensionContext && session) {
+        void persistSessionSummary(extensionContext, session);
     }
 
     if (!telemetryCollector) {
@@ -76,9 +128,32 @@ function resolveTelemetryDataTypeMode(dataTypeModeOverride?: DataTypeMode): Data
 }
 
 function persistCurrentSessionSummary(): void {
-    if (extensionContext && sessionTelemetry) {
-        void persistSessionSummary(extensionContext, sessionTelemetry);
+    const session = activeSessionTelemetry();
+    if (extensionContext && session) {
+        void persistSessionSummary(extensionContext, session);
     }
+}
+
+/**
+ * Asks for the column name. A header that is not a valid identifier (e.g. Product Name) is offered already
+ * quoted for the editor's dialect; anything typed must be a valid plain, qualified or quoted identifier, or
+ * empty for no column. Returns undefined when the user presses Escape.
+ */
+async function promptForColumnName(suggestedColumnName: string, languageId: string): Promise<string | undefined> {
+    const quoteStyle = identifierQuoteStyleForDialect(bucketSqlDialectFamily(languageId));
+    const value = await vscode.window.showInputBox({
+        prompt: 'Enter column name to use in the IN clause (optional). Press Escape to cancel.',
+        placeHolder: 'e.g., customer_id, dbo.Customer.CustomerID or "Product Name"',
+        value: toSafeSqlIdentifier(suggestedColumnName, quoteStyle),
+        validateInput: input => input.trim() === '' || isSafeSqlIdentifier(input)
+            ? undefined
+            : {
+                message: `Not a valid SQL identifier. Quote it, for example ${toSafeSqlIdentifier(input, quoteStyle)}.`,
+                severity: vscode.InputBoxValidationSeverity.Error
+            }
+    });
+
+    return value === undefined ? undefined : value.trim();
 }
 
 function logSqlGenerationTelemetry(details: {
@@ -116,18 +191,17 @@ export async function activate(context: vscode.ExtensionContext) {
     await context.globalState.update('hasActivatedBefore', true);
 
     // Initialize session telemetry state
-    sessionTelemetry = {
-        session_id: generateUuidV7(),
-        start_time: new Date().toISOString(),
-        total_sql_generations: 0,
-        by_command: {},
-        by_clause_type: {},
-        deduped_count: 0,
-        duplicates_removed_total: 0,
-        error_count: 0
-    };
+    sessionTelemetry = createSessionTelemetry();
 
-    void sendPendingSessionSummaries(context, telemetryCollector, sessionTelemetry.session_id);
+    if (isTelemetryEnabled()) {
+        void sendPendingSessionSummaries(context, telemetryCollector, sessionTelemetry.session_id);
+    } else {
+        void clearPendingSessionSummaries(context);
+    }
+
+    context.subscriptions.push(vscode.env.onDidChangeTelemetryEnabled(() => {
+        void handleTelemetryPreferenceChange(context);
+    }));
 
     // Register commands
     let copyDisposable = vscode.commands.registerCommand('extension.copyAsInStatement', async () => {
@@ -200,6 +274,9 @@ export async function activate(context: vscode.ExtensionContext) {
         if (e.affectsConfiguration('inQueryGenerator')) {
             updateStatusBarItem(statusBarItem);
         }
+        if (e.affectsConfiguration('inQueryGenerator.telemetry.enabled')) {
+            void handleTelemetryPreferenceChange(context);
+        }
     }));
 
     context.subscriptions.push(
@@ -220,7 +297,13 @@ export async function activate(context: vscode.ExtensionContext) {
 }
 
 // Direct paste as IN/NOT IN
-async function processAndPasteClipboardDirect(forceNotIn: boolean, distinctOverride: boolean | undefined, dataTypeModeOverride: DataTypeMode | undefined, context: vscode.ExtensionContext) {
+async function processAndPasteClipboardDirect(
+    forceNotIn: boolean,
+    distinctOverride: boolean | undefined,
+    dataTypeModeOverride: DataTypeMode | undefined,
+    context: vscode.ExtensionContext,
+    firstRowIsHeader?: boolean
+) {
     try {
         const editor = vscode.window.activeTextEditor;
         if (!editor) {
@@ -237,14 +320,17 @@ async function processAndPasteClipboardDirect(forceNotIn: boolean, distinctOverr
         const preparedValues = await prepareClipboardValuesForDirectPaste(
             clipboardText,
             parseText,
-            async (items, placeHolder) => vscode.window.showQuickPick(items, { placeHolder })
+            async (items, placeHolder) => vscode.window.showQuickPick(items, { placeHolder }),
+            { firstRowIsHeader }
         );
 
         if (!preparedValues) {
             return; // User cancelled the picker.
         }
 
-        let parsedData = preparedValues.values;
+        let parsedData = preparedValues.sqlLiterals
+            ? formatSqlLiteralsForStatement(preparedValues.sqlLiterals, dataTypeModeOverride)
+            : preparedValues.values;
 
         if (parsedData.length === 0) {
             vscode.window.showWarningMessage('No valid data found in clipboard.');
@@ -261,9 +347,17 @@ async function processAndPasteClipboardDirect(forceNotIn: boolean, distinctOverr
             return;
         }
 
-        const inStatement = generateStatementWithMode(parsedData, undefined, forceNotIn, dataTypeModeOverride);
-        await insertStatement(editor, inStatement);
-        recordSessionSqlGeneration(sessionTelemetry, {
+        const inStatement = generateStatementWithMode(
+            parsedData,
+            undefined,
+            forceNotIn,
+            dataTypeModeOverride,
+            preparedValues.sqlLiterals !== undefined
+        );
+        if (!await insertStatement(editor, inStatement)) {
+            return;
+        }
+        recordSessionSqlGeneration(activeSessionTelemetry(), {
             commandName: 'pasteAs' + (forceNotIn ? 'NotIn' : 'In') + 'StatementDirect',
             clauseType: forceNotIn ? 'NOT IN' : 'IN',
             removed: preparedStatement.removed,
@@ -285,7 +379,7 @@ async function processAndPasteClipboardDirect(forceNotIn: boolean, distinctOverr
             clauseType: forceNotIn ? 'NOT IN' : 'IN',
             removed: preparedStatement.removed,
             useDistinct: preparedStatement.useDistinct
-        }));
+        }) + (preparedValues.skippedHeader ? ` Header "${preparedValues.skippedHeader}" was not included.` : ''));
         showClauseNullWarning(
             forceNotIn ? 'NOT IN' : 'IN',
             clauseSafety.nullLikeCount,
@@ -296,6 +390,10 @@ async function processAndPasteClipboardDirect(forceNotIn: boolean, distinctOverr
             await trackUsageAndPromptRating(context, EXTENSION_ID);
         }
     } catch (error) {
+        if (isSqlClauseParseError(error)) {
+            showSqlClauseParseWarning('Clipboard', error);
+            return;
+        }
         recordExtensionError(error, 'processAndPasteClipboardDirect');
         vscode.window.showErrorMessage('Error processing clipboard.');
     }
@@ -338,8 +436,40 @@ async function showPasteSpecialDropdown() {
         label: string;
         option: 'cancel';
     };
+    type PasteSpecialHeaderOption = {
+        itemType: 'header_modifier';
+        label: string;
+        description: string;
+        detail: string;
+    };
+
+    // 'default' = each action's own default (Paste IN/NOT IN: first row is data; Paste Column: header).
+    type FirstRowMode = 'default' | 'header' | 'data';
+    const nextFirstRowMode: Record<FirstRowMode, FirstRowMode> = { default: 'header', header: 'data', data: 'default' };
+    const cycleDetail = 'Select to cycle: header, data, action default. Applies to this run only.';
+    const firstRowModeItems: Record<FirstRowMode, PasteSpecialHeaderOption> = {
+        default: {
+            itemType: 'header_modifier',
+            label: '$(list-ordered) First row: action default (current)',
+            description: 'Modifier: Paste IN keeps the first row; Paste Column treats it as a header',
+            detail: cycleDetail
+        },
+        header: {
+            itemType: 'header_modifier',
+            label: '$(check) First row: header (current)',
+            description: 'Modifier: the first row is left out of the values',
+            detail: cycleDetail
+        },
+        data: {
+            itemType: 'header_modifier',
+            label: '$(circle-large-outline) First row: data (current)',
+            description: 'Modifier: every row, including the first, becomes a value',
+            detail: cycleDetail
+        }
+    };
 
     let distinctOverride = initialDistinctOverride;
+    let firstRowMode: FirstRowMode = 'default';
 
     let actionChoice: PasteSpecialActionOption | undefined;
     while (!actionChoice) {
@@ -357,8 +487,9 @@ async function showPasteSpecialDropdown() {
                 detail: 'Your saved setting will not change.'
             };
 
-        const actionOptions: Array<PasteSpecialModifierOption | PasteSpecialActionOption | PasteSpecialCancelOption> = [
+        const actionOptions: Array<PasteSpecialModifierOption | PasteSpecialHeaderOption | PasteSpecialActionOption | PasteSpecialCancelOption> = [
             modifierOption,
+            firstRowModeItems[firstRowMode],
             { itemType: 'action', label: 'Paste IN Statement', command: 'extension.pasteAsInStatementDirect', option: 'paste_in_statement' },
             { itemType: 'action', label: 'Paste NOT IN Statement', command: 'extension.pasteAsNotInStatementDirect', option: 'paste_not_in_statement' },
             { itemType: 'action', label: 'Paste Column + IN Statement (use Copy with Header to select data)', command: 'extension.pasteColumnInStatement', option: 'paste_column_in_statement' },
@@ -366,7 +497,7 @@ async function showPasteSpecialDropdown() {
             { itemType: 'cancel', label: 'Cancel', option: 'cancel' }
         ];
 
-        const selectedOption = await vscode.window.showQuickPick<PasteSpecialModifierOption | PasteSpecialActionOption | PasteSpecialCancelOption>(actionOptions, {
+        const selectedOption = await vscode.window.showQuickPick<PasteSpecialModifierOption | PasteSpecialHeaderOption | PasteSpecialActionOption | PasteSpecialCancelOption>(actionOptions, {
             placeHolder: 'Stage 1 of 2: Select paste action',
             ignoreFocusOut: true
         });
@@ -378,6 +509,11 @@ async function showPasteSpecialDropdown() {
 
         if (selectedOption.itemType === 'modifier') {
             distinctOverride = !distinctOverride;
+            continue;
+        }
+
+        if (selectedOption.itemType === 'header_modifier') {
+            firstRowMode = nextFirstRowMode[firstRowMode];
             continue;
         }
 
@@ -420,6 +556,8 @@ async function showPasteSpecialDropdown() {
     stageReached = 3;
     emitFunnel(true, distinctOverride);
 
+    const firstRowIsHeader = firstRowMode === 'default' ? undefined : firstRowMode === 'header';
+
     // Execute the chosen action with all overrides
     switch (actionChoice.command) {
         case 'extension.pasteAsInStatementDirect':
@@ -427,20 +565,20 @@ async function showPasteSpecialDropdown() {
                 vscode.window.showErrorMessage('Extension context is not available.');
                 return;
             }
-            await processAndPasteClipboardDirect(false, distinctOverride, dataTypeModeOverride, extensionContext);
+            await processAndPasteClipboardDirect(false, distinctOverride, dataTypeModeOverride, extensionContext, firstRowIsHeader);
             break;
         case 'extension.pasteAsNotInStatementDirect':
             if (!extensionContext) {
                 vscode.window.showErrorMessage('Extension context is not available.');
                 return;
             }
-            await processAndPasteClipboardDirect(true, distinctOverride, dataTypeModeOverride, extensionContext);
+            await processAndPasteClipboardDirect(true, distinctOverride, dataTypeModeOverride, extensionContext, firstRowIsHeader);
             break;
         case 'extension.pasteColumnInStatement':
-            await processColumnPaste(false, distinctOverride, dataTypeModeOverride);
+            await processColumnPaste(false, distinctOverride, dataTypeModeOverride, firstRowIsHeader);
             break;
         case 'extension.pasteColumnNotInStatement':
-            await processColumnPaste(true, distinctOverride, dataTypeModeOverride);
+            await processColumnPaste(true, distinctOverride, dataTypeModeOverride, firstRowIsHeader);
             break;
         default:
             break;
@@ -448,7 +586,12 @@ async function showPasteSpecialDropdown() {
 }
 
 // Paste Column + IN/NOT IN
-async function processColumnPaste(forceNotIn: boolean, distinctOverride: boolean | undefined, dataTypeModeOverride: DataTypeMode | undefined) {
+async function processColumnPaste(
+    forceNotIn: boolean,
+    distinctOverride: boolean | undefined,
+    dataTypeModeOverride: DataTypeMode | undefined,
+    firstRowIsHeader?: boolean
+) {
     try {
         const editor = vscode.window.activeTextEditor;
         if (!editor) {
@@ -464,20 +607,21 @@ async function processColumnPaste(forceNotIn: boolean, distinctOverride: boolean
 
         const preparedValues = await prepareClipboardValuesForColumnPaste(
             clipboardText,
-            async (items, placeHolder) => vscode.window.showQuickPick(items, { placeHolder })
+            async (items, placeHolder) => vscode.window.showQuickPick(items, { placeHolder }),
+            { firstRowIsHeader }
         );
 
         if (!preparedValues) {
             return; // User cancelled
         }
 
-        if (preparedValues.source === 'raw_lines') {
-            vscode.window.showInformationMessage('No column headers detected in clipboard data. You will be prompted to enter the column name manually.');
-        }
-
-        let values = preparedValues.values;
+        let values = preparedValues.sqlLiterals
+            ? formatSqlLiteralsForStatement(preparedValues.sqlLiterals, dataTypeModeOverride)
+            : preparedValues.values;
         if (values.length === 0) {
-            vscode.window.showWarningMessage('No valid data found in selected column.');
+            vscode.window.showWarningMessage(preparedValues.skippedHeader !== undefined
+                ? 'Paste Column treats the first row as a header, and there are no values below it. Use Paste IN for a plain list, or choose "First row: data" in Paste Special.'
+                : 'No valid data found in selected column.');
             return;
         }
 
@@ -491,18 +635,24 @@ async function processColumnPaste(forceNotIn: boolean, distinctOverride: boolean
             return;
         }
 
-        // Prompt for column name (suggest detected header if available)
-        const suggestedColumnName = preparedValues.suggestedColumnName;
-        const columnNameInput = await vscode.window.showInputBox({
-            prompt: 'Enter column name to use in the IN clause (optional)',
-            placeHolder: 'e.g., customer_id',
-            value: suggestedColumnName
-        });
+        // Prompt for column name (suggest detected header if available). Escape cancels the whole command.
+        const columnNameInput = await promptForColumnName(preparedValues.suggestedColumnName, editor.document.languageId);
+        if (columnNameInput === undefined) {
+            return;
+        }
 
-        const resolvedColumnName = columnNameInput || suggestedColumnName;
-        const inStatement = generateStatementWithMode(values, resolvedColumnName, forceNotIn, dataTypeModeOverride);
-        await insertStatement(editor, inStatement);
-        recordSessionSqlGeneration(sessionTelemetry, {
+        const resolvedColumnName = columnNameInput;
+        const inStatement = generateStatementWithMode(
+            values,
+            resolvedColumnName,
+            forceNotIn,
+            dataTypeModeOverride,
+            preparedValues.sqlLiterals !== undefined
+        );
+        if (!await insertStatement(editor, inStatement)) {
+            return;
+        }
+        recordSessionSqlGeneration(activeSessionTelemetry(), {
             commandName: 'pasteColumn' + (forceNotIn ? 'NotIn' : 'In') + 'Statement',
             clauseType: forceNotIn ? 'NOT IN' : 'IN',
             removed: preparedStatement.removed,
@@ -532,6 +682,10 @@ async function processColumnPaste(forceNotIn: boolean, distinctOverride: boolean
             clauseSafety.removedNullsFromNotIn
         );
     } catch (error) {
+        if (isSqlClauseParseError(error)) {
+            showSqlClauseParseWarning('Clipboard', error);
+            return;
+        }
         recordExtensionError(error, 'processColumnPaste');
         vscode.window.showErrorMessage('Error processing column paste.');
     }
@@ -550,7 +704,8 @@ async function processSelection(context: vscode.ExtensionContext) {
                 if (selectedText.length > 100000) {
                     vscode.window.showWarningMessage('Processing a large amount of data. This might take a moment.');
                 }
-                let data = parseText(selectedText);
+                const sqlLiterals = parseSqlInClauseLiterals(selectedText);
+                let data = sqlLiterals ? formatSqlLiteralsForStatement(sqlLiterals) : parseText(selectedText);
                 if (data.length === 0) {
                     vscode.window.showWarningMessage('No valid data found in selection.');
                     return;
@@ -566,9 +721,12 @@ async function processSelection(context: vscode.ExtensionContext) {
                     return;
                 }
 
-                const inStatement = generateInStatement(data);
-                await previewAndApplyStatement({ inStatement, editor, isCopyCommand: true });
-                recordSessionSqlGeneration(sessionTelemetry, {
+                const inStatement = generateInStatement(data, undefined, undefined, sqlLiterals !== null);
+                const outcome = await previewAndApplyStatement({ inStatement, editor, isCopyCommand: true });
+                if (outcome === 'cancelled' || outcome === 'edit_failed') {
+                    return;
+                }
+                recordSessionSqlGeneration(activeSessionTelemetry(), {
                     commandName: 'copyAsInStatement',
                     clauseType: useNotIn ? 'NOT IN' : 'IN',
                     removed: preparedStatement.removed,
@@ -593,8 +751,9 @@ async function processSelection(context: vscode.ExtensionContext) {
                     clauseSafety.nullLikeCount,
                     clauseSafety.removedNullsFromNotIn
                 );
-                const itemCount = data.length;
-                vscode.window.showInformationMessage(buildSelectionCopiedMessage(itemCount));
+                if (outcome === 'copied') {
+                    vscode.window.showInformationMessage(buildSelectionCopiedMessage(data.length));
+                }
                 await trackUsageAndPromptRating(context, EXTENSION_ID);
             } else {
                 vscode.window.showWarningMessage('No text selected.');
@@ -603,6 +762,10 @@ async function processSelection(context: vscode.ExtensionContext) {
             vscode.window.showWarningMessage('No active text editor.');
         }
     } catch (error) {
+        if (isSqlClauseParseError(error)) {
+            showSqlClauseParseWarning('Selection', error);
+            return;
+        }
         recordExtensionError(error, 'processSelection');
         vscode.window.showErrorMessage('Error processing selection.');
     }
@@ -625,10 +788,11 @@ async function processBatchData() {
             return;
         }
 
-        const { hasHeaders, data } = detectTableData(selectedText);
+        // Batch processing is header-based: the first row is always the header, whatever the heuristic says.
+        const { data } = detectTableData(selectedText);
 
-        if (!hasHeaders || data.length <= 1) {
-            vscode.window.showWarningMessage('Selected text does not appear to be tabular data with headers.');
+        if (data.length <= 1 || data[0].length < 2) {
+            vscode.window.showWarningMessage('Select tabular data with a header row followed by at least one data row.');
             return;
         }
 
@@ -645,22 +809,21 @@ async function processBatchDataFromArray(data: string[][]) {
     const dialectFamily = bucketSqlDialectFamily(editor.document.languageId);
 
     const headers = data[0];
+    // Carry the column index on each item: headers can repeat (two "ID" columns), so a label lookup
+    // would return the first match.
     const columns = headers.map((header, index) => ({
-        label: header,
-        index: index
+        label: header || `Column ${index + 1}`,
+        description: `column ${index + 1}`,
+        index
     }));
 
     const selectedColumn = await vscode.window.showQuickPick(
-        columns.map(col => col.label),
+        columns,
         { placeHolder: 'Select column for IN clause' }
     );
 
     if (selectedColumn) {
-        const columnIndex = columns.find(col => col.label === selectedColumn)?.index;
-        if (columnIndex === undefined) {
-            vscode.window.showWarningMessage('Selected column could not be resolved.');
-            return;
-        }
+        const columnIndex = selectedColumn.index;
         let values = data.slice(1).map(row => row[columnIndex] || '').filter(val => val !== '');
 
         if (values.length === 0) {
@@ -673,15 +836,17 @@ async function processBatchDataFromArray(data: string[][]) {
         const clauseSafety = applyClauseNullSafety(values, false);
         values = clauseSafety.values;
 
-        const columnNameInput = await vscode.window.showInputBox({
-            prompt: 'Enter column name to use in the IN clause (optional)',
-            placeHolder: 'e.g., customer_id',
-            value: selectedColumn
-        });
+        const columnNameInput = await promptForColumnName(headers[columnIndex] ?? '', editor.document.languageId);
+        if (columnNameInput === undefined) {
+            return;
+        }
 
         const inStatement = generateInStatement(values, columnNameInput, false);
-        await previewAndApplyStatement({ inStatement, editor, isCopyCommand: false });
-        recordSessionSqlGeneration(sessionTelemetry, {
+        const outcome = await previewAndApplyStatement({ inStatement, editor, isCopyCommand: false });
+        if (outcome === 'cancelled' || outcome === 'edit_failed') {
+            return;
+        }
+        recordSessionSqlGeneration(activeSessionTelemetry(), {
             commandName: 'batchProcessInStatement',
             clauseType: 'IN',
             removed: preparedStatement.removed,
@@ -724,8 +889,8 @@ async function explodeInClauseToLines(context: vscode.ExtensionContext) {
         try {
             values = parseSqlInClauseValues(selectedText);
         } catch (error) {
-            if (error instanceof Error && error.message === 'Malformed SQL IN clause.') {
-                vscode.window.showWarningMessage('Selected text contains a malformed SQL IN/NOT IN clause.');
+            if (isSqlClauseParseError(error)) {
+                showSqlClauseParseWarning('Selection', error);
                 return;
             }
             throw error;
@@ -736,8 +901,16 @@ async function explodeInClauseToLines(context: vscode.ExtensionContext) {
             return;
         }
 
+        if (values.length === 0) {
+            // Replacing the selection with nothing would silently delete it.
+            vscode.window.showWarningMessage('The selected IN/NOT IN clause has no values to explode.');
+            return;
+        }
+
         const lineEnding = editor.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-        await insertStatement(editor, values.join(lineEnding));
+        if (!await insertStatement(editor, values.join(lineEnding))) {
+            return;
+        }
         vscode.window.showInformationMessage(`Exploded ${values.length} value${values.length === 1 ? '' : 's'} into lines.`);
         await trackUsageAndPromptRating(context, EXTENSION_ID);
     } catch (error) {
@@ -758,13 +931,18 @@ export function parseText(text: string): string[] {
     }
 }
 
-export function generateInStatement(data: string[], columnName?: string, forceNotIn?: boolean): string {
+export function generateInStatement(
+    data: string[],
+    columnName?: string,
+    forceNotIn?: boolean,
+    preformatted: boolean = false
+): string {
     if (data.length === 0) {
         vscode.window.showWarningMessage('No data to generate IN statement.');
         return '';
     }
 
-    return generateStatement(data, columnName, forceNotIn);
+    return generateStatement(data, columnName, forceNotIn, preformatted);
 }
 
 export function formatValue(item: string): string {

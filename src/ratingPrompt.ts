@@ -81,6 +81,7 @@ export async function trackUsageAndPromptRating(
     const backoffCount = context.globalState.get<number>(RATING_BACKOFF_KEY, 0);
 
     if (!ratingPromptShown && !ratingDismissed && usageCounter >= getNextThreshold(backoffCount)) {
-        await showRatingPrompt(context, extensionId);
+        // Don't await: the toast stays until dismissed, and the command that triggered it should finish now.
+        void showRatingPrompt(context, extensionId);
     }
 }

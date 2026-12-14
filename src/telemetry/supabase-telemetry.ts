@@ -26,15 +26,44 @@ async function getSupabaseClient() {
   return supabase;
 }
 
-function isTelemetryEnabled(): boolean {
-  // Respect both VS Code global and extension-specific settings
+export function isTelemetryEnabled(): boolean {
+  // Respect both VS Code global and extension-specific settings. The extension setting is
+  // application-scoped, so a workspace's settings cannot turn it back on.
   const globalEnabled = vscode.env.isTelemetryEnabled;
   const extEnabled = vscode.workspace.getConfiguration('inQueryGenerator.telemetry').get<boolean>('enabled', true);
   return globalEnabled && extEnabled;
 }
 
+/** Result of one insert request: the subset of the Supabase response the collector needs. */
+export interface TelemetryInsertResult {
+  error: { message: string } | null;
+  status?: number;
+}
+
+export interface TelemetryCollectorOptions {
+  /** Sends one batch. Defaults to an insert into the Supabase telemetry table. */
+  sendEvents?: (events: TelemetryEvent[]) => Promise<TelemetryInsertResult>;
+  /** Current consent. Defaults to VS Code's telemetry setting combined with the extension setting. */
+  isEnabled?: () => boolean;
+  /** Set false in tests to avoid the periodic flush timer. */
+  startFlushTimer?: boolean;
+}
+
+async function insertIntoSupabase(events: TelemetryEvent[]): Promise<TelemetryInsertResult> {
+  const client = await getSupabaseClient();
+  const { error, status } = await client.from('extension_telemetry').insert(events);
+  return { error, status };
+}
+
 export class SupabaseTelemetryCollector implements TelemetryCollector {
   private queue: TelemetryEvent[] = [];
+  /**
+   * Incremented by clearQueue() on opt-out. A batch that was already in flight compares epochs before
+   * requeueing after a failure, so events gathered before an opt-out are never retried after it.
+   */
+  private consentEpoch = 0;
+  private readonly sendEvents: (events: TelemetryEvent[]) => Promise<TelemetryInsertResult>;
+  private readonly isEnabled: () => boolean;
   private flushTimer: NodeJS.Timeout | undefined;
   private activeFlush: Promise<void> | undefined;
   private consecutiveFailures = 0;
@@ -44,9 +73,21 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
   private readonly maxRetries = 3;
   private readonly isDev: boolean;
 
-  constructor(extensionMode: vscode.ExtensionMode = vscode.ExtensionMode.Production) {
+  constructor(
+    extensionMode: vscode.ExtensionMode = vscode.ExtensionMode.Production,
+    options: TelemetryCollectorOptions = {}
+  ) {
     this.isDev = extensionMode !== vscode.ExtensionMode.Production;
-    this.flushTimer = setInterval(() => this.flush(), this.flushInterval);
+    this.sendEvents = options.sendEvents ?? insertIntoSupabase;
+    this.isEnabled = options.isEnabled ?? isTelemetryEnabled;
+    if (options.startFlushTimer !== false) {
+      this.flushTimer = setInterval(() => this.flush(), this.flushInterval);
+    }
+  }
+
+  /** Number of events waiting to be sent. */
+  get pendingEventCount(): number {
+    return this.queue.length;
   }
 
   async logEvent(
@@ -54,7 +95,7 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
     properties?: Record<string, TelemetryScalar>,
     measurements?: Record<string, number>
   ): Promise<void> {
-    if (!isTelemetryEnabled()) return;
+    if (!this.isEnabled()) return;
 
     const event = buildTelemetryInsertEvent({
       id: generateUuidV7(),
@@ -75,6 +116,12 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
     if (this.queue.length >= this.batchSize) {
       await this.flush();
     }
+  }
+
+  /** Drops every queued, unsent event. Called when the user opts out so nothing sends if they opt back in. */
+  clearQueue(): void {
+    this.queue = [];
+    this.consentEpoch += 1;
   }
 
   // --- Helper methods moved to class scope ---
@@ -103,7 +150,7 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
       return;
     }
 
-    if (!isTelemetryEnabled() || this.queue.length === 0) return;
+    if (!this.isEnabled() || this.queue.length === 0) return;
 
     const flushPromise = this.runFlushLoop();
     this.activeFlush = flushPromise;
@@ -118,7 +165,7 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
   }
 
   private async runFlushLoop(): Promise<void> {
-    while (isTelemetryEnabled() && this.queue.length > 0) {
+    while (this.isEnabled() && this.queue.length > 0) {
       const eventsToSend = this.queue.splice(0, this.batchSize);
       const shouldContinue = await this.sendBatch(eventsToSend);
       if (!shouldContinue) {
@@ -128,9 +175,9 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
   }
 
   private async sendBatch(eventsToSend: TelemetryEvent[]): Promise<boolean> {
+    const epochAtSend = this.consentEpoch;
     try {
-      const client = await getSupabaseClient();
-      const { error, status } = await client.from('extension_telemetry').insert(eventsToSend);
+      const { error, status } = await this.sendEvents(eventsToSend);
       if (error) {
         const isPermanent = typeof status === 'number' && status >= 400 && status < 500 && status !== 429;
         if (isPermanent) {
@@ -141,19 +188,26 @@ export class SupabaseTelemetryCollector implements TelemetryCollector {
           return true;
         }
 
-        this.handleTransientFailure(eventsToSend, `${error.message} (status: ${status})`);
+        this.handleTransientFailure(eventsToSend, `${error.message} (status: ${status})`, epochAtSend);
         return false;
       }
 
       this.consecutiveFailures = 0;
       return true;
     } catch (err) {
-      this.handleTransientFailure(eventsToSend, err instanceof Error ? err.message : String(err));
+      this.handleTransientFailure(eventsToSend, err instanceof Error ? err.message : String(err), epochAtSend);
       return false;
     }
   }
 
-  private handleTransientFailure(events: TelemetryEvent[], message: string): void {
+  private handleTransientFailure(events: TelemetryEvent[], message: string, epochAtSend: number): void {
+    if (epochAtSend !== this.consentEpoch || !this.isEnabled()) {
+      // The user opted out while this batch was in flight: drop it instead of keeping it for a retry.
+      telemetryOutputChannel.appendLine(`[Telemetry] Dropped ${events.length} event(s) after opt-out.`);
+      this.consecutiveFailures = 0;
+      return;
+    }
+
     this.consecutiveFailures += 1;
     telemetryOutputChannel.appendLine(
       `[Telemetry] Send failed (attempt ${this.consecutiveFailures}/${this.maxRetries}): ${message}`

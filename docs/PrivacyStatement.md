@@ -65,6 +65,14 @@ You can disable telemetry in either of these ways.
 
 - Open **Settings** and search for `"inQueryGenerator.telemetry"`
 - Disable `inQueryGenerator.telemetry.enabled`
+- This is a user-level setting. Workspace settings cannot turn it back on.
+
+#### What Happens When You Opt Out
+
+- Collection stops immediately, including the per-session usage counts.
+- Events waiting to be sent and session summaries stored for later delivery are deleted, so nothing gathered before or during the opt-out is sent if you turn telemetry back on later.
+- If a send was already in progress when you opted out and it fails, those events are discarded rather than kept for a retry.
+- This applies whichever of the two settings you change, and takes effect without restarting VS Code.
 
 ---
 
