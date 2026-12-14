@@ -61,9 +61,16 @@ checks(check_name, ok, detail) as (
          null
   from t
   union all
+  -- Looked up by OID so a missing schema gives ok = false instead of ERROR 3F000.
+  select 'schema telemetry_internal exists (migration 1 applied)',
+         exists (select 1 from pg_namespace where nspname = 'telemetry_internal'),
+         case when not exists (select 1 from pg_namespace where nspname = 'telemetry_internal')
+              then 'missing: apply migrations 1 and 2 before this check' end
+  union all
   select 'API roles have no USAGE on telemetry_internal',
-         not has_schema_privilege('anon', 'telemetry_internal', 'USAGE')
-           and not has_schema_privilege('authenticated', 'telemetry_internal', 'USAGE'),
+         coalesce((select not has_schema_privilege('anon', n.oid, 'USAGE')
+                            and not has_schema_privilege('authenticated', n.oid, 'USAGE')
+                   from pg_namespace n where n.nspname = 'telemetry_internal'), false),
          null
   union all
   select 'created_at trigger present and enabled',
