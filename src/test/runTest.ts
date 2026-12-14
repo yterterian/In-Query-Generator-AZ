@@ -61,16 +61,29 @@ function forwardOutputWithFiltering(
     });
 }
 
-function getVSCodeExecutableRelativePath(): string {
+function getCachedVSCodeExecutable(cacheEntryPath: string): string {
     if (process.platform === 'darwin') {
-        return path.join('Visual Studio Code.app', 'Contents', 'MacOS', 'Electron');
+        const contentsPath = path.join(cacheEntryPath, 'Visual Studio Code.app', 'Contents');
+        const macosPath = path.join(contentsPath, 'MacOS');
+
+        try {
+            const plist = fs.readFileSync(path.join(contentsPath, 'Info.plist'), 'utf8');
+            const executable = /<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1];
+            if (executable && executable !== '.' && executable !== '..' && !/[\\/]/.test(executable)) {
+                const executablePath = path.join(macosPath, executable);
+                if (fs.existsSync(executablePath)) {
+                    return executablePath;
+                }
+            }
+        } catch {
+            // Fall back for older bundles and let the downloader handle incomplete cache entries.
+        }
+
+        const modernPath = path.join(macosPath, 'Code');
+        return fs.existsSync(modernPath) ? modernPath : path.join(macosPath, 'Electron');
     }
 
-    if (process.platform === 'win32') {
-        return 'Code.exe';
-    }
-
-    return 'code';
+    return path.join(cacheEntryPath, process.platform === 'win32' ? 'Code.exe' : 'code');
 }
 
 function compareVersions(a: string, b: string): number {
@@ -100,7 +113,6 @@ function resolveVSCodeExecutablePath(cacheRoot: string): string | undefined {
         return undefined;
     }
 
-    const executableRelativePath = getVSCodeExecutableRelativePath();
     const cachedEntries = fs.readdirSync(cacheRoot, { withFileTypes: true })
         .filter(entry => entry.isDirectory())
         .map(entry => {
@@ -109,7 +121,7 @@ function resolveVSCodeExecutablePath(cacheRoot: string): string | undefined {
                 return undefined;
             }
 
-            const executablePath = path.join(cacheRoot, entry.name, executableRelativePath);
+            const executablePath = getCachedVSCodeExecutable(path.join(cacheRoot, entry.name));
             if (!fs.existsSync(executablePath)) {
                 return undefined;
             }
