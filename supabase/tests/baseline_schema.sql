@@ -51,6 +51,7 @@ alter table public.extension_telemetry enable row level security;
 create policy "Allow insert for anon" on public.extension_telemetry
   as permissive for insert to anon with check (true);
 
-revoke all on table public.extension_telemetry from public;
+-- Supabase's default privileges grant ALL on new public tables to the API roles; production has only INSERT for anon.
+revoke all on table public.extension_telemetry from public, anon, authenticated;
 grant insert on table public.extension_telemetry to anon;
 grant all on table public.extension_telemetry to service_role;

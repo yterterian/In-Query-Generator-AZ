@@ -57,6 +57,23 @@ The local tests reproduce the Data API insert at the SQL level. Before productio
 3. A 0.16.5 mixed batch of 20 succeeds.
 4. **An older client stays quiet.** Point a 0.15.0 build at staging (or replay its exact request), trigger an error event, and confirm over several flush intervals that no retry loop starts and the output panel never opens.
 
+These are scripted. They need an empty staging project, never production:
+
+1. In the staging SQL editor, run [tests/staging_baseline.sql](tests/staging_baseline.sql). It refuses to run if the table already exists. Run [checks/pre_migration_metadata.sql](checks/pre_migration_metadata.sql) to confirm the replica matches production (all `ok`), then migrations 1 and 2 in order, then [checks/post_migration.sql](checks/post_migration.sql); every row must be `ok`.
+2. Run the API checks with the staging URL and its anon or publishable key (the production project ref is refused):
+
+   ```bash
+   STAGING_URL=https://<staging-ref>.supabase.co STAGING_ANON_KEY=<key> node supabase/tests/staging_api_check.mjs
+   ```
+
+   - Check 4 runs the **real v0.15.0 collector**, taken from git tag `v0.15.0` and bundled with a stub `vscode` module.
+   - It sends a legacy batch that includes an error with message and stack, then runs three flush cycles.
+   - It passes only if the collector never calls the output panel's `show()` and leaves nothing queued for retry.
+   - The other checks use the current client library.
+3. Run [tests/staging_verify.sql](tests/staging_verify.sql) in the staging SQL editor with the run ID the script prints. It confirms the legacy error row holds only `error_context`, all 20 modern rows were stored, nothing rejected was stored, and every `created_at` is the server time.
+
+`node supabase/tests/staging_api_check.mjs --build-only` checks the legacy collector bundle without any network access.
+
 ## Database permissions after migration 1
 
 | Role | Before | After |
