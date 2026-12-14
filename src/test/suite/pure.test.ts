@@ -587,6 +587,14 @@ describe('Pure Function Unit Tests', () => {
             );
         });
 
+        it('handles long whitespace runs after the clause in linear time', () => {
+            const padding = ' '.repeat(200000);
+            const started = Date.now();
+            assert.throws(() => parseSqlInClauseLiterals(`IN (1)${padding}x`), /single IN/);
+            assert.deepStrictEqual(parseSqlInClauseLiterals(`IN (1)${padding};${padding}`), [{ value: '1', quoted: false }]);
+            assert.ok(Date.now() - started < 1000, 'parsing should not backtrack on whitespace');
+        });
+
         it('treats text that does not start like an IN clause as a plain list', () => {
             assert.strictEqual(parseSqlInClauseLiterals('WHERE id IN (1, 2)'), null);
             assert.deepStrictEqual(parseText('alpha, beta'), ['alpha', 'beta']);

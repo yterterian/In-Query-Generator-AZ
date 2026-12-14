@@ -116,7 +116,10 @@ function parseSqlValueList(text: string): string[] | null {
         throw new SqlClauseParseError('malformed', 'the closing parenthesis is missing');
     }
 
-    if (!/^\s*;?\s*$/.test(trimmed.slice(closeIndex + 1))) {
+    // Plain string check rather than /^\s*;?\s*$/, whose adjacent \s* groups backtrack polynomially on long
+    // whitespace runs (CodeQL js/polynomial-redos).
+    const trailing = trimmed.slice(closeIndex + 1).trim();
+    if (trailing !== '' && trailing !== ';') {
         throw new SqlClauseParseError(
             'unsupported',
             'only a single IN (...) list can be rebuilt, not a compound condition or anything after it'
