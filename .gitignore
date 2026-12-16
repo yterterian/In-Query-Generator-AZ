@@ -36,15 +36,22 @@ bfg-1.14.0.jar
 
 # Local environment variables
 .env
+.env.*
+!.env.example
+supabase/.temp/
+supabase/.branches/
 
 # Ignore Cline rules folder
 .clinerules/
 
-# Ignore Claude Code files
+# Local agent settings and personal instructions
 .claude/
-CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE.md
+!/CLAUDE.md
 docs/plans/2026-02-23-remove-azdata-dependency.md
 
 # Local tool state (session logs, memory caches)
 .remember/
 .claude-mem/
+.codex/
