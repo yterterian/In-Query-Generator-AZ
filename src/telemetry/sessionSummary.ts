@@ -49,6 +49,11 @@ export async function persistSessionSummary(
   await context.globalState.update(PENDING_SUMMARIES_KEY, pending);
 }
 
+/** Deletes stored summaries of earlier sessions. Called on opt-out so they are never sent later. */
+export async function clearPendingSessionSummaries(context: vscode.ExtensionContext): Promise<void> {
+  await context.globalState.update(PENDING_SUMMARIES_KEY, undefined);
+}
+
 export async function sendPendingSessionSummaries(
   context: vscode.ExtensionContext,
   collector: SessionSummarySink,

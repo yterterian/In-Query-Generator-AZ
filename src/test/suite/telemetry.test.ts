@@ -12,7 +12,7 @@ import {
   sanitizeTelemetryEvent
 } from '../../telemetry/privacy';
 import { buildTelemetryInsertEvent } from '../../telemetry/event-builder';
-import { persistSessionSummary, sendPendingSessionSummaries } from '../../telemetry/sessionSummary';
+import { clearPendingSessionSummaries, persistSessionSummary, sendPendingSessionSummaries } from '../../telemetry/sessionSummary';
 import { buildSqlGenerationProperties } from '../../telemetry/sql-generation-properties';
 import {
   EXTENSION_TELEMETRY_COLUMN_TYPES,
@@ -234,6 +234,42 @@ describe('Telemetry Privacy Tests', () => {
       context.globalState.get<Record<string, unknown>>('inQueryGenerator.pendingSessionSummaries', {}),
       {}
     );
+  });
+
+  it('clearPendingSessionSummaries deletes stored summaries so an opt-out is never replayed later', async () => {
+    const store = new Map<string, unknown>();
+    const context = {
+      globalState: {
+        get<T>(key: string, defaultValue?: T): T {
+          return (store.has(key) && store.get(key) !== undefined ? store.get(key) : defaultValue) as T;
+        },
+        update(key: string, value: unknown): Thenable<void> {
+          store.set(key, value);
+          return Promise.resolve();
+        }
+      }
+    } as unknown as vscode.ExtensionContext;
+
+    await persistSessionSummary(context, {
+      session_id: 'session-opted-out',
+      start_time: '2026-07-04T00:00:00.000Z',
+      total_sql_generations: 2,
+      by_command: { copyAsInStatement: 2 },
+      by_clause_type: { IN: 2 },
+      deduped_count: 0,
+      duplicates_removed_total: 0,
+      error_count: 0
+    });
+    await clearPendingSessionSummaries(context);
+
+    const captured: string[] = [];
+    await sendPendingSessionSummaries(context, {
+      async logEvent(eventName: string) {
+        captured.push(eventName);
+      }
+    }, 'session-live');
+
+    assert.deepStrictEqual(captured, []);
   });
 
   it('getDurationSeconds returns a non-negative rounded duration', () => {

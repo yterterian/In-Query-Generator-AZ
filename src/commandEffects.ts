@@ -32,8 +32,13 @@ interface TelemetryOptions {
     useDistinct: boolean;
 }
 
-async function writeStatementToEditor(editor: vscode.TextEditor, inStatement: string): Promise<void> {
-    await editor.edit(editBuilder => {
+/** What actually happened to a generated statement, so callers only report success when it is true. */
+export type StatementOutcome = 'inserted' | 'copied' | 'cancelled' | 'edit_failed';
+
+export const EDIT_FAILED_MESSAGE = 'Could not insert the statement: the editor rejected the edit (it may be read-only or have changed).';
+
+async function writeStatementToEditor(editor: vscode.TextEditor, inStatement: string): Promise<boolean> {
+    return editor.edit(editBuilder => {
         if (editor.selection.isEmpty) {
             editBuilder.insert(editor.selection.active, inStatement);
         } else {
@@ -42,23 +47,31 @@ async function writeStatementToEditor(editor: vscode.TextEditor, inStatement: st
     });
 }
 
+async function insertWithFeedback(editor: vscode.TextEditor, inStatement: string): Promise<StatementOutcome> {
+    if (await writeStatementToEditor(editor, inStatement)) {
+        vscode.window.showInformationMessage('IN statement inserted!');
+        return 'inserted';
+    }
+
+    vscode.window.showErrorMessage(EDIT_FAILED_MESSAGE);
+    return 'edit_failed';
+}
+
 export async function previewAndApplyStatement({
     inStatement,
     editor,
     isCopyCommand
-}: PreviewOptions): Promise<void> {
+}: PreviewOptions): Promise<StatementOutcome> {
     const config = vscode.workspace.getConfiguration('inQueryGenerator');
     const alwaysShowPreview = config.get<boolean>('alwaysShowPreview', true);
 
     if (!alwaysShowPreview) {
         if (isCopyCommand) {
             await vscode.env.clipboard.writeText(inStatement);
-            vscode.window.showInformationMessage('Copied as IN statement to clipboard!');
-        } else {
-            await writeStatementToEditor(editor, inStatement);
-            vscode.window.showInformationMessage('IN statement inserted!');
+            return 'copied';
         }
-        return;
+
+        return insertWithFeedback(editor, inStatement);
     }
 
     const maxPreviewLength = 70;
@@ -75,16 +88,28 @@ export async function previewAndApplyStatement({
     });
 
     if (selectedAction === 'Insert at cursor') {
-        await writeStatementToEditor(editor, inStatement);
-        vscode.window.showInformationMessage('IN statement inserted!');
-    } else if (selectedAction === 'Copy to clipboard') {
-        await vscode.env.clipboard.writeText(inStatement);
-        vscode.window.showInformationMessage('Copied IN statement to clipboard!');
+        return insertWithFeedback(editor, inStatement);
     }
+
+    if (selectedAction === 'Copy to clipboard') {
+        await vscode.env.clipboard.writeText(inStatement);
+        if (!isCopyCommand) {
+            vscode.window.showInformationMessage('Copied IN statement to clipboard!');
+        }
+        return 'copied';
+    }
+
+    return 'cancelled';
 }
 
-export async function insertStatement(editor: vscode.TextEditor, inStatement: string): Promise<void> {
-    await writeStatementToEditor(editor, inStatement);
+/** Inserts or replaces the selection. Returns false (and tells the user) when the editor rejects the edit. */
+export async function insertStatement(editor: vscode.TextEditor, inStatement: string): Promise<boolean> {
+    if (await writeStatementToEditor(editor, inStatement)) {
+        return true;
+    }
+
+    vscode.window.showErrorMessage(EDIT_FAILED_MESSAGE);
+    return false;
 }
 
 export function recordSessionSqlGeneration(

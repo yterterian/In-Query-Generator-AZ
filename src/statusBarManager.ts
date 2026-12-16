@@ -1,6 +1,25 @@
 import * as vscode from 'vscode';
 
-function getPinnedActionDisplay(action: string): { text: string; tooltip: string; command: string } {
+/**
+ * The only commands the status bar may run. statusBarActions can come from workspace settings, so an
+ * arbitrary command ID there must never be wired to the familiar "SQL IN Tools" button.
+ */
+export const PINNABLE_STATUS_BAR_COMMANDS = [
+    'extension.copyAsInStatement',
+    'extension.pasteAsInStatementDirect',
+    'extension.pasteAsNotInStatementDirect',
+    'extension.pasteSpecialInStatement',
+    'extension.pasteColumnInStatement',
+    'extension.pasteColumnNotInStatement'
+] as const;
+
+type PinnableStatusBarCommand = typeof PINNABLE_STATUS_BAR_COMMANDS[number];
+
+export function isPinnableStatusBarCommand(action: unknown): action is PinnableStatusBarCommand {
+    return typeof action === 'string' && (PINNABLE_STATUS_BAR_COMMANDS as readonly string[]).includes(action);
+}
+
+function getPinnedActionDisplay(action: PinnableStatusBarCommand): { text: string; tooltip: string; command: string } {
     switch (action) {
         case 'extension.copyAsInStatement':
             return {
@@ -38,12 +57,6 @@ function getPinnedActionDisplay(action: string): { text: string; tooltip: string
                 tooltip: 'Paste Column + NOT IN Statement',
                 command: action
             };
-        default:
-            return {
-                text: 'SQL IN Tools',
-                tooltip: 'SQL IN/NOT IN features',
-                command: action
-            };
     }
 }
 
@@ -53,11 +66,13 @@ export function createStatusBarItem(): vscode.StatusBarItem {
 
 export function updateStatusBarItem(statusBarItem: vscode.StatusBarItem): void {
     const config = vscode.workspace.getConfiguration('inQueryGenerator');
-    const statusBarActions = config.get<string[]>('statusBarActions', ['dropdown']);
+    const configuredActions = config.get<unknown>('statusBarActions', ['dropdown']);
+    const statusBarActions = Array.isArray(configuredActions) ? configuredActions : ['dropdown'];
     const splitOnWhitespace = config.get<boolean>('splitOnWhitespace', false);
     const useNotIn = config.get<boolean>('useNotIn', false);
 
-    if (statusBarActions.length === 1 && statusBarActions[0] === 'dropdown') {
+    if (statusBarActions.length > 0 && !isPinnableStatusBarCommand(statusBarActions[0])) {
+        // 'dropdown' and any unsupported or unknown command ID fall back to the dropdown.
         statusBarItem.text = 'SQL IN Tools';
         statusBarItem.tooltip = 'Click to access SQL IN/NOT IN features';
         statusBarItem.command = 'extension.pasteSpecialInStatement';
@@ -65,7 +80,7 @@ export function updateStatusBarItem(statusBarItem: vscode.StatusBarItem): void {
         return;
     }
 
-    if (statusBarActions.length > 0) {
+    if (statusBarActions.length > 0 && isPinnableStatusBarCommand(statusBarActions[0])) {
         const display = getPinnedActionDisplay(statusBarActions[0]);
         statusBarItem.text = display.text;
         statusBarItem.tooltip = display.tooltip + ' (right-click for dropdown)';

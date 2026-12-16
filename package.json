@@ -3,7 +3,7 @@
   "displayName": "SQL IN Clause Generator",
   "publisher": "YakovT",
   "description": "SQL IN Clause Generator: Instantly generate SQL IN/NOT IN clauses from lists, Excel, or tabular data. SQL Formatter, Generate SQL, SQL Automation, productivity tool, list to SQL, Excel data, batch processing, deduplication, and smart data type detection for VS Code.",
-  "version": "0.16.4",
+  "version": "0.16.5",
   "icon": "images/logo-icon.png",
   "engines": {
     "vscode": "^1.95.0",
@@ -46,7 +46,8 @@
         "inQueryGenerator.telemetry.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable or disable telemetry data collection for SQL IN Clause Generator. If disabled, no usage data will be sent."
+          "description": "Enable or disable telemetry data collection for SQL IN Clause Generator. When disabled, no usage data is collected, stored or sent, and anything not yet sent is deleted. VS Code's own telemetry setting also applies. This is a user-level setting; workspace settings cannot change it.",
+          "scope": "application"
         },
         "inQueryGenerator.splitOnWhitespace": {
           "type": "boolean",
@@ -61,7 +62,7 @@
         "inQueryGenerator.defaultColumnName": {
           "type": "string",
           "default": "",
-          "description": "Default column name to use in the IN clause."
+          "description": "Default column name to use in the IN clause. Must be a valid SQL identifier: plain (customer_id), qualified (dbo.Customer.CustomerID) or quoted (\"Product Name\", [Product Name]). An invalid value is ignored with a warning."
         },
         "inQueryGenerator.detectDataTypes": {
           "type": "boolean",
@@ -71,7 +72,7 @@
         "inQueryGenerator.alwaysShowPreview": {
           "type": "boolean",
           "default": true,
-          "description": "Always show a preview of the generated IN statement before inserting or copying."
+          "description": "Show a preview (insert, copy or cancel) before applying the result of Copy as IN Statement and batch processing. The Paste commands insert directly."
         },
         "inQueryGenerator.formatOptions": {
           "type": "object",
@@ -88,14 +89,18 @@
               "description": "Put each value on a separate line."
             },
             "maxValuesPerLine": {
-              "type": "number",
+              "type": "integer",
               "default": 5,
-              "description": "Maximum number of values per line when not using oneValuePerLine."
+              "description": "Maximum number of values per line when not using oneValuePerLine (0 = no limit, maximum 1000).",
+              "minimum": 0,
+              "maximum": 1000
             },
             "indentSize": {
-              "type": "number",
+              "type": "integer",
               "default": 4,
-              "description": "Number of spaces to use for indentation in multi-line format."
+              "description": "Number of spaces to use for indentation in multi-line format (0 to 16).",
+              "minimum": 0,
+              "maximum": 16
             }
           }
         },
@@ -104,7 +109,19 @@
           "default": [
             "dropdown"
           ],
-          "description": "Status bar mode. Use 'dropdown' for the default menu, or put a command ID first (for example 'extension.copyAsInStatement' or 'extension.pasteAsInStatementDirect') to pin that action. If multiple command IDs are provided, only the first is currently used."
+          "description": "Status bar mode. Use 'dropdown' for the default menu, or put one of this extension's command IDs first (for example 'extension.copyAsInStatement' or 'extension.pasteAsInStatementDirect') to pin that action. Any other value falls back to the dropdown. If multiple command IDs are provided, only the first is used.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "dropdown",
+              "extension.copyAsInStatement",
+              "extension.pasteAsInStatementDirect",
+              "extension.pasteAsNotInStatementDirect",
+              "extension.pasteSpecialInStatement",
+              "extension.pasteColumnInStatement",
+              "extension.pasteColumnNotInStatement"
+            ]
+          }
         },
         "inQueryGenerator.distinctValues": {
           "type": "boolean",
@@ -113,8 +130,8 @@
         },
         "inQueryGenerator.distinctCaseSensitive": {
           "type": "boolean",
-          "default": false,
-          "description": "When deduplicating, treat values as distinct if their case differs (e.g., 'A' vs 'a')."
+          "default": true,
+          "description": "When deduplicating, treat values that differ only in case as distinct (e.g. 'ABC123' and 'abc123' are both kept). Turn off to collapse them, for example when your database uses a case-insensitive collation."
         },
         "inQueryGenerator.distinctTrimWhitespace": {
           "type": "boolean",
@@ -222,14 +239,22 @@
       {
         "id": "sql-in-clause-generator.gettingStarted",
         "title": "Get Started With SQL IN Clause Generator",
-        "description": "Generate, reverse, and batch-build SQL IN clauses with the extension's core workflows.",
+        "description": "Generate, reverse, and batch-build SQL IN clauses, and control how the first row is used.",
         "steps": [
           {
             "id": "sql-in-clause-generator.paste-special",
             "title": "Generate a clause with Paste Special",
-            "description": "Use [Paste Special In Statement](command:extension.pasteSpecialInStatement) to build an `IN` or `NOT IN` clause with inline distinct/all control and data type formatting.",
+            "description": "Use [Paste Special In Statement](command:extension.pasteSpecialInStatement) to build an `IN` or `NOT IN` clause with per-run distinct/all and first-row (header or data) control, plus data type formatting.",
             "completionEvents": [
               "onCommand:extension.pasteSpecialInStatement"
+            ]
+          },
+          {
+            "id": "sql-in-clause-generator.first-row",
+            "title": "Choose how the first row is used",
+            "description": "[Paste IN Statement](command:extension.pasteAsInStatementDirect) keeps every value, including the first row, so a plain list pastes with no extra prompt. [Paste Column + IN Statement](command:extension.pasteColumnInStatement) treats the first row as the header and suggests it as the column name. To change this for one paste, use **First row** in Paste Special, or the header toggle at the bottom of the multi-column picker. Escape at any prompt cancels without changing your editor or clipboard.",
+            "completionEvents": [
+              "onCommand:extension.pasteColumnInStatement"
             ]
           },
           {
@@ -243,7 +268,7 @@
           {
             "id": "sql-in-clause-generator.batch-process",
             "title": "Build a clause from tabular data",
-            "description": "Highlight tabular data with headers and run [Process Table Data as IN Statement](command:extension.batchProcessInStatement) to generate a clause from the column you choose.",
+            "description": "Highlight tabular data with a header row and run [Process Table Data as IN Statement](command:extension.batchProcessInStatement) to generate a clause from the column you choose. The first row is always used as the header.",
             "completionEvents": [
               "onCommand:extension.batchProcessInStatement"
             ]
@@ -274,9 +299,9 @@
     "@secretlint/node": "^10.2.2",
     "@types/node": "^14.14.6",
     "@types/vscode": "^1.50.0",
-    "@typescript-eslint/eslint-plugin": "^8.33.0",
-    "@typescript-eslint/parser": "^8.33.0",
-    "@vscode/test-electron": "^2.3.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/parser": "^8.75.0",
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
     "c8": "^10.1.3",
     "esbuild": "^0.28.1",

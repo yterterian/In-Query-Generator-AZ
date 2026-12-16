@@ -3,6 +3,8 @@ import * as vscode from 'vscode';
 import { DataTypeMode } from '../../pure';
 import { showKeybindingScopeNoticeOnce } from '../../migrationNotices';
 import { createStatusBarItem, updateStatusBarItem } from '../../statusBarManager';
+import { SupabaseTelemetryCollector, TelemetryInsertResult } from '../../telemetry/supabase-telemetry';
+import { TelemetryEvent } from '../../telemetry/types';
 import { applyClauseNullSafety, generateStatementWithMode, prepareValuesForStatement } from '../../statementPreparation';
 
 describe('Helper Module Host Tests', () => {
@@ -122,6 +124,93 @@ describe('Helper Module Host Tests', () => {
                 statusBarItem.dispose();
             }
         });
+    });
+
+    it('updateStatusBarItem falls back to the dropdown for a command ID outside the allowlist', async () => {
+        await withConfigOverrides({
+            statusBarActions: ['workbench.action.terminal.new']
+        }, () => {
+            const statusBarItem = createStatusBarItem();
+
+            try {
+                updateStatusBarItem(statusBarItem);
+
+                assert.strictEqual(statusBarItem.text, 'SQL IN Tools');
+                assert.strictEqual(statusBarItem.command, 'extension.pasteSpecialInStatement');
+            } finally {
+                statusBarItem.dispose();
+            }
+        });
+    });
+
+    it('a telemetry batch that fails after opt-out is dropped, not requeued for later delivery', async () => {
+        let enabled = true;
+        const sent: TelemetryEvent[][] = [];
+        let failInFlight: (error: Error) => void = () => undefined;
+        let firstSendStarted: () => void = () => undefined;
+        const firstSend = new Promise<void>(resolve => {
+            firstSendStarted = resolve;
+        });
+
+        const collector = new SupabaseTelemetryCollector(vscode.ExtensionMode.Test, {
+            isEnabled: () => enabled,
+            startFlushTimer: false,
+            sendEvents: events => {
+                sent.push(events);
+                if (sent.length === 1) {
+                    firstSendStarted();
+                    return new Promise<TelemetryInsertResult>((_resolve, reject) => {
+                        failInFlight = reject;
+                    });
+                }
+                return Promise.resolve({ error: null, status: 201 });
+            }
+        });
+
+        try {
+            await collector.logEvent('before_opt_out', { n: 1 });
+            const flushing = collector.flush();
+            await firstSend;
+
+            // Opt out while the request is in flight, as the extension does on a preference change.
+            enabled = false;
+            collector.clearQueue();
+            failInFlight(new Error('network down'));
+            await flushing;
+
+            assert.strictEqual(collector.pendingEventCount, 0);
+
+            // Opting back in must not resend the earlier batch.
+            enabled = true;
+            await collector.flush();
+            assert.strictEqual(sent.length, 1);
+        } finally {
+            enabled = false;
+            await collector.dispose();
+        }
+    });
+
+    it('a transient failure while still opted in is requeued for retry', async () => {
+        let attempts = 0;
+        const collector = new SupabaseTelemetryCollector(vscode.ExtensionMode.Test, {
+            isEnabled: () => true,
+            startFlushTimer: false,
+            sendEvents: async () => {
+                attempts++;
+                return attempts === 1 ? { error: { message: 'unavailable' }, status: 503 } : { error: null, status: 201 };
+            }
+        });
+
+        try {
+            await collector.logEvent('retry_me');
+            await collector.flush();
+            assert.strictEqual(collector.pendingEventCount, 1);
+            await collector.flush();
+            assert.strictEqual(collector.pendingEventCount, 0);
+            assert.strictEqual(attempts, 2);
+        } finally {
+            await collector.dispose();
+        }
     });
 
     it('showKeybindingScopeNoticeOnce records dismissal immediately so it only shows once', async () => {
