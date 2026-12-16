@@ -231,9 +231,16 @@ export function parseText(
             .map(item => item.trim())
             .filter(item => item !== '');
     } else {
-        // Preserve empty items created by delimiters so the original list stays traceable.
-        const trimmedBoundaryText = text.replace(/^[\r\n]+|[\r\n]+$/g, '');
-        result = trimmedBoundaryText
+        // Scan each boundary once. Tabs, commas and interior blank lines represent fields.
+        let start = 0;
+        let end = text.length;
+        while (start < end && (text[start] === '\r' || text[start] === '\n')) {
+            start++;
+        }
+        while (end > start && (text[end - 1] === '\r' || text[end - 1] === '\n')) {
+            end--;
+        }
+        result = text.slice(start, end)
             .split(/\r\n|\n|\r/)
             .flatMap(splitDelimitedLine);
     }
