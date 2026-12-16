@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { showWarning } from './commandWarnings';
 import {
     generateInStatement as pureGenerateInStatement,
     formatValue as pureFormatValue,
@@ -141,7 +142,7 @@ export function resolveColumnName(explicitColumnName: string | undefined, config
         return configured;
     }
 
-    vscode.window.showWarningMessage(
+    showWarning(
         `The inQueryGenerator.defaultColumnName setting "${configured}" is not a valid SQL identifier, so it was not used. `
         + `Quote it in your settings, for example ${toSafeSqlIdentifier(configured)}.`
     );
