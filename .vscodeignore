@@ -27,6 +27,9 @@ node_modules/**
 .vscode/
 .claude/
 .clinerules/
+**/AGENTS.md
+**/CLAUDE.md
+**/CLAUDE.local.md
 
 # Git and environment
 .gitignore
@@ -40,7 +43,6 @@ node_modules/**
 bfg-1.14.0.jar
 __azurite_db_queue__.json
 __azurite_db_queue_extent__.json
-CLAUDE.md
 
 # Package lock (not needed in extension)
 package-lock.json
