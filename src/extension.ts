@@ -37,7 +37,7 @@ import {
 } from './commandEffects';
 import { clearPendingSessionSummaries, sendPendingSessionSummaries, persistSessionSummary } from './telemetry/sessionSummary';
 import { showKeybindingScopeNoticeOnce } from './migrationNotices';
-import { trackUsageAndPromptRating } from './ratingPrompt';
+import { RatingPromptHost, trackUsageAndPromptRating } from './ratingPrompt';
 import { createStatusBarItem, updateStatusBarItem } from './statusBarManager';
 
 let telemetryCollector: SupabaseTelemetryCollector | undefined;
@@ -45,6 +45,13 @@ let sessionTelemetry: SessionTelemetryState | undefined;
 let statusBarItem: vscode.StatusBarItem;
 let extensionContext: vscode.ExtensionContext | undefined;
 const EXTENSION_ID = 'YakovT.sql-in-query-statement-generator';
+
+const ratingPromptHost: RatingPromptHost = {
+    showPrompt: (message, ...actions) => vscode.window.showInformationMessage(message, ...actions),
+    showInformation: message => { void vscode.window.showInformationMessage(message); },
+    openExternal: url => vscode.env.openExternal(vscode.Uri.parse(url)),
+    writeClipboard: text => vscode.env.clipboard.writeText(text)
+};
 
 function isSqlClauseParseError(error: unknown): error is SqlClauseParseError {
     return error instanceof SqlClauseParseError;
@@ -85,6 +92,19 @@ async function handleTelemetryPreferenceChange(context: vscode.ExtensionContext)
     telemetryCollector?.clearQueue();
     sessionTelemetry = createSessionTelemetry();
     await clearPendingSessionSummaries(context);
+}
+
+/** Counts a successful command for the rating prompt. Never waits for the prompt's answer and never throws. */
+async function recordSuccessfulUse(): Promise<void> {
+    if (!extensionContext) {
+        return;
+    }
+
+    try {
+        await trackUsageAndPromptRating(extensionContext.globalState, EXTENSION_ID, ratingPromptHost);
+    } catch {
+        // The rating prompt must never turn a successful command into an error.
+    }
 }
 
 function recordExtensionError(error: unknown, context: string): void {
@@ -205,7 +225,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
     // Register commands
     let copyDisposable = vscode.commands.registerCommand('extension.copyAsInStatement', async () => {
-        await processSelection(context);
+        await processSelection();
     });
 
     // Direct paste as IN
@@ -243,7 +263,7 @@ export async function activate(context: vscode.ExtensionContext) {
     });
 
     let explodeInClauseDisposable = vscode.commands.registerCommand('extension.explodeInClauseToLines', async () => {
-        await explodeInClauseToLines(context);
+        await explodeInClauseToLines();
     });
 
     let toggleSplitCommand = vscode.commands.registerCommand('inQueryGenerator.toggleSplitOnWhitespace', async () => {
@@ -385,10 +405,7 @@ async function processAndPasteClipboardDirect(
             clauseSafety.nullLikeCount,
             clauseSafety.removedNullsFromNotIn
         );
-        // Track usage for rating prompt
-        if (context) {
-            await trackUsageAndPromptRating(context, EXTENSION_ID);
-        }
+        await recordSuccessfulUse();
     } catch (error) {
         if (isSqlClauseParseError(error)) {
             showSqlClauseParseWarning('Clipboard', error);
@@ -681,6 +698,7 @@ async function processColumnPaste(
             clauseSafety.nullLikeCount,
             clauseSafety.removedNullsFromNotIn
         );
+        await recordSuccessfulUse();
     } catch (error) {
         if (isSqlClauseParseError(error)) {
             showSqlClauseParseWarning('Clipboard', error);
@@ -692,7 +710,7 @@ async function processColumnPaste(
 }
 
 // Existing logic for selection, batch, and preview
-async function processSelection(context: vscode.ExtensionContext) {
+async function processSelection() {
     try {
         const editor = vscode.window.activeTextEditor;
         if (editor) {
@@ -754,7 +772,7 @@ async function processSelection(context: vscode.ExtensionContext) {
                 if (outcome === 'copied') {
                     vscode.window.showInformationMessage(buildSelectionCopiedMessage(data.length));
                 }
-                await trackUsageAndPromptRating(context, EXTENSION_ID);
+                await recordSuccessfulUse();
             } else {
                 vscode.window.showWarningMessage('No text selected.');
             }
@@ -867,10 +885,11 @@ async function processBatchDataFromArray(data: string[][]) {
             vscode.window.showInformationMessage(buildDeduplicationMessage('Batch', preparedStatement.removed));
         }
         showClauseNullWarning('IN', clauseSafety.nullLikeCount, clauseSafety.removedNullsFromNotIn);
+        await recordSuccessfulUse();
     }
 }
 
-async function explodeInClauseToLines(context: vscode.ExtensionContext) {
+async function explodeInClauseToLines() {
     try {
         const editor = vscode.window.activeTextEditor;
         if (!editor) {
@@ -912,7 +931,7 @@ async function explodeInClauseToLines(context: vscode.ExtensionContext) {
             return;
         }
         vscode.window.showInformationMessage(`Exploded ${values.length} value${values.length === 1 ? '' : 's'} into lines.`);
-        await trackUsageAndPromptRating(context, EXTENSION_ID);
+        await recordSuccessfulUse();
     } catch (error) {
         recordExtensionError(error, 'explodeInClauseToLines');
         vscode.window.showErrorMessage('Error exploding SQL IN clause.');

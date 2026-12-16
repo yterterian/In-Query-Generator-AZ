@@ -287,7 +287,7 @@
     "test": "node ./out/test/runTest.js",
     "coverage": "c8 --reporter=html --reporter=text npm test",
     "pretest:pure": "npm run compile",
-    "test:pure": "node ./out/test/suite/runUnitTests.js pure.test.js inputPreparation.test.js telemetry.test.js",
+    "test:pure": "node ./out/test/suite/runUnitTests.js pure.test.js inputPreparation.test.js telemetry.test.js ratingPrompt.test.js",
     "coverage:pure": "c8 --reporter=html --reporter=text npm run test:pure",
     "lint": "eslint src --ext .ts",
     "lint:fix": "eslint src --ext .ts --fix",
