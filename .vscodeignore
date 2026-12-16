@@ -11,14 +11,9 @@ esbuild.js
 eslint.config.js
 .nycrc.json
 
-# Coverage scripts and output
+# Coverage output
 .coverage/
 .coverage/**
-direct-coverage.js
-simple-coverage.js
-run-istanbul.js
-vscode-coverage.js
-vscode-ext-coverage.js
 coverage/
 .nyc_output/
 
@@ -32,10 +27,15 @@ node_modules/**
 .vscode/
 .claude/
 .clinerules/
+**/AGENTS.md
+**/CLAUDE.md
+**/CLAUDE.local.md
 
 # Git and environment
 .gitignore
 .env
+.env.*
+.codex/**
 
 # Misc
 *.log
@@ -43,7 +43,6 @@ node_modules/**
 bfg-1.14.0.jar
 __azurite_db_queue__.json
 __azurite_db_queue_extent__.json
-CLAUDE.md
 
 # Package lock (not needed in extension)
 package-lock.json

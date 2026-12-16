@@ -1,6 +1,7 @@
 {
   "extends": "@istanbuljs/nyc-config-typescript",
   "all": true,
+  "exclude-after-remap": true,
   "check-coverage": false,
   "extension": [
     ".ts"
