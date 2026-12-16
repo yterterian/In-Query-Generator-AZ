@@ -1,16 +1,26 @@
 // File: src/test/suite/index.ts
+import { readdirSync } from 'fs';
 import * as path from 'path';
-import { glob } from 'glob';
 import { runTestFiles } from './testHarness';
 
-export function run(): Promise<void> {
-    const testsRoot = path.resolve(__dirname, '.');
-    console.log(`Looking for test files in: ${testsRoot}`);
+function findTests(directory: string): string[] {
+    return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+        if (entry.name.startsWith('.')) {
+            return [];
+        }
+        const file = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+            return findTests(file);
+        }
+        return entry.isFile() && entry.name.endsWith('.test.js') ? [file] : [];
+    });
+}
 
-    return glob('**/*.test.js', { cwd: testsRoot })
-        .then((files: string[]) => {
-            console.log(`Found ${files.length} test files:`);
-            files.forEach((file: string) => console.log(`- Adding test file: ${file}`));
-            return runTestFiles(files.map(file => path.resolve(testsRoot, file)));
-        });
+export async function run(): Promise<void> {
+    const files = findTests(__dirname).sort();
+    if (!files.length) {
+        throw new Error(`No compiled tests found in ${__dirname}`);
+    }
+    console.log(`Found ${files.length} test files:`, files);
+    await runTestFiles(files);
 }
