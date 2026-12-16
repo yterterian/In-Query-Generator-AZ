@@ -37,9 +37,9 @@ export interface RatingPromptShown {
     answered: Promise<void>;
 }
 
-// Only one prompt at a time. The answer is stored when the user responds, so without this
+// Allow one pending prompt per extension state. The answer is stored when the user responds, so without this
 // every use while the toast is still open would pass the threshold check again.
-let promptOpen = false;
+const pendingPrompts = new WeakSet<RatingState>();
 
 /**
  * Uses between a deferral and the next prompt: 50 after the first "later", 150 after the second,
@@ -152,15 +152,15 @@ export async function trackUsageAndPromptRating(
     const ratingPromptShown = state.get<boolean>(RATING_PROMPT_KEY, false);
     const ratingDismissed = state.get<boolean>(RATING_DISMISSED_KEY, false);
 
-    if (options.deferPrompt || promptOpen || ratingPromptShown || ratingDismissed || usageCounter < getNextPromptAt(state)) {
+    if (options.deferPrompt || pendingPrompts.has(state) || ratingPromptShown || ratingDismissed || usageCounter < getNextPromptAt(state)) {
         return undefined;
     }
 
-    promptOpen = true;
+    pendingPrompts.add(state);
     const answered = showRatingPrompt(state, host, extensionId)
         .catch(() => undefined)
         .finally(() => {
-            promptOpen = false;
+            pendingPrompts.delete(state);
         });
 
     // Wrapped in an object: returning the promise itself from an async function would make callers wait for the answer.

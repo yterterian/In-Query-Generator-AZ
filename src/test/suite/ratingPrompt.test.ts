@@ -225,6 +225,21 @@ describe('Rating prompt', () => {
     });
 
     describe('timing', () => {
+        it('keeps pending prompts independent across extension states', async () => {
+            const pendingHost = createHost();
+            pendingHost.hold = true;
+            const state = createState({ [USAGE_KEY]: 9 });
+            const pending = await trackUsageAndPromptRating(state, EXTENSION_ID, pendingHost);
+            assert.ok(pending);
+            try {
+                assert.deepStrictEqual(await simulateUses(createState(), createHost(), 10), [10]);
+                assert.strictEqual(await trackUsageAndPromptRating(state, EXTENSION_ID, pendingHost), undefined);
+            } finally {
+                pendingHost.release(LATER_ACTION);
+                await pending.answered;
+            }
+        });
+
         it('does not show a second prompt while the first is still open', async () => {
             const state = createState();
             const host = createHost();
