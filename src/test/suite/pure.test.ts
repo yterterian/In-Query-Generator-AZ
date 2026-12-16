@@ -191,6 +191,22 @@ describe('Pure Function Unit Tests', () => {
             assert.deepStrictEqual(parseText(input, false), ['a', '', 'b']);
         });
 
+        it('strips only boundary line breaks and keeps empty fields and interior lines', () => {
+            const input = '\r\n\n\r\tA\r\n\r\nB,\n\r\n';
+            assert.deepStrictEqual(parseText(input), ['', 'A', '', 'B', '']);
+            assert.deepStrictEqual(parseText('\r\n \nA\n \r'), ['', 'A', '']);
+            assert.deepStrictEqual(parseText('\r\n\n\r'), []);
+        });
+
+        it('preserves long runs of interior blank lines in a pasted list', () => {
+            const count = 10000;
+            const result = parseText('A' + '\n'.repeat(count) + 'B\r\n');
+            assert.strictEqual(result.length, count + 1);
+            assert.strictEqual(result[0], 'A');
+            assert.ok(result.slice(1, -1).every(value => value === ''));
+            assert.strictEqual(result[count], 'B');
+        });
+
         it('preserves explicit empty string literals in SQL IN clauses', () => {
             const input = "name IN ('Alice', '', 'Bob')";
             assert.deepStrictEqual(parseText(input, false), ['Alice', '', 'Bob']);

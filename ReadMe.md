@@ -10,7 +10,11 @@ SQL IN Clause Generator is a powerful extension for VS Code that streamlines the
 
 ---
 
-## What's New In v0.16.5
+## What's New In v0.16.6
+
+Pasting a list with many consecutive blank lines now avoids a parsing slowdown. Interior blank rows and empty fields keep their positions.
+
+### Highlights from v0.16.5
 
 A hardening release focused on never changing or losing your data without telling you.
 
@@ -382,6 +386,10 @@ Asset_Number IN (1336, 138804, 8869)
 ---
 
 ## Changelog
+
+### Version 0.16.6 - December 2026
+
+- Fixed a performance issue when trimming line breaks from copied or selected lists. The parser now scans each end once and preserves blank values inside the list.
 
 ### Version 0.16.5 - December 2026
 
