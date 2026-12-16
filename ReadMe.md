@@ -10,13 +10,18 @@ SQL IN Clause Generator is a powerful extension for VS Code that streamlines the
 
 ---
 
-## What's New In v0.16.4
+## What's New In v0.16.5
 
-- Fixed silent truncation for comma-rich pasted values that were previously cut off at the first unquoted comma.
-- Made comma and semicolon parsing parenthesis-aware so descriptions like `Fixed plant (electrical, mechanical)` no longer inflate column counts.
-- Added headerless table picker options to either keep each original line as one value or flatten every detected field into one value list, with visible value counts in the picker.
-- Added clipboard-preparation `source` telemetry for SQL generation events and kept cancellation of the new picker silent.
-- Preserved the `0.16.3` reverse workflow, walkthrough, and dialect-demand instrumentation while extending the clipboard path safely.
+A hardening release focused on never changing or losing your data without telling you.
+
+- **Behaviour change: duplicates are now compared case-sensitively by default.** `ABC123` and `abc123` are both kept. If your database uses a case-insensitive collation (common on SQL Server) and you want them collapsed, turn off `inQueryGenerator.distinctCaseSensitive`.
+- **Behaviour change: Paste IN/NOT IN keep every value, including the first row.** A first value such as `A123` is no longer dropped because it looked like a header. Paste Column treats the first row as the header. See [First Row and Headers](#first-row-and-headers).
+- **Existing IN clauses are rebuilt exactly.** `'123'`, `'NULL'`, `''` and `' ABC '` keep their types. Compound conditions, expressions and unquoted names are rejected with an explanation instead of being misread, and nothing is changed.
+- **Column names must be valid SQL identifiers.** Headers such as `Product Name` are offered quoted, invalid names can't be entered, and an invalid `defaultColumnName` setting is ignored with a warning.
+- **Telemetry opt-out is immediate and complete**, including requests already in flight. See the [Privacy Statement](docs/PrivacyStatement.md).
+- Escape and Cancel always leave your editor and clipboard unchanged.
+
+Full details are in the [Changelog](#changelog).
 
 ---
 
@@ -58,6 +63,7 @@ SQL IN Clause Generator is a powerful extension for VS Code that streamlines the
 - Copy values from a table, spreadsheet, or any source.
 - In your SQL editor, right-click and select **Paste IN Statement** (or use Ctrl+Shift+V).
 - The extension formats and inserts the values as an SQL IN clause.
+- Every pasted value is kept, including the first row. See [First Row and Headers](#first-row-and-headers).
 
 ### 2. **Copy as IN Statement**
 
@@ -72,9 +78,13 @@ SQL IN Clause Generator is a powerful extension for VS Code that streamlines the
   **Stage 1: Action Selection**
   - The menu defaults to your configured `inQueryGenerator.distinctValues` setting.
   - Use the first row in the list to switch between **Distinct values** and **All values** for the current run only.
+  - Use the second row to set **First row** for the current run only. Selecting it cycles through:
+    - **action default**: Paste IN/NOT IN keep the first row as a value; Paste Column treats it as a header.
+    - **header**: the first row is left out of the values.
+    - **data**: every row, including the first, becomes a value.
   - **Paste IN Statement**: Standard IN clause.
   - **Paste NOT IN Statement**: Standard NOT IN clause.
-  - **Paste Column + IN Statement**: Select a column from tabular data (with headers).
+  - **Paste Column + IN Statement**: Use the first row as the header and column name.
   - **Paste Column + NOT IN Statement**: Same as above, but for NOT IN.
 
   **Stage 2: Data Type Override**
@@ -93,8 +103,49 @@ SQL IN Clause Generator is a powerful extension for VS Code that streamlines the
 - Select tabular data (with headers) in your editor.
 - Open the Command Palette and run **Process Table Data as IN Statement**.
 - Select the column for the IN clause and optionally specify a column name.
+- The first row of the selection is always used as the header row.
 
 ---
+
+## First Row and Headers
+
+The extension never drops the first row just because it *looks* like a header. Each command has one predictable rule:
+
+| Command | First row by default | How to change it for one run |
+|---|---|---|
+| **Paste IN / Paste NOT IN** | A value. Every pasted value is kept. | Paste Special, then set **First row: header** |
+| **Paste Column + IN / NOT IN** | The header. It is left out of the values and suggested as the column name. | Paste Special, then set **First row: data** |
+| **Process Table Data as IN Statement** | The header. | Not applicable: this command works on tables with headers. |
+| **Multi-column clipboard data** (any paste) | The command's default above | Select the **First row is data** / **First row is a header** item at the bottom of the column picker |
+
+- A plain list pastes straight in with no extra prompt. For example, Paste IN on `A123`, `456`, `789` gives `IN ('A123', 456, 789)`, and `ID`, `WA`, `OR` gives `IN ('ID', 'WA', 'OR')`.
+- For a column with a header, such as `OrderNumber`, `123`, `456`, use **Paste Column + IN**: `OrderNumber IN (123, 456)`. Paste IN would give `IN ('OrderNumber', 123, 456)`.
+- In the column picker, toggling the first row updates the column labels and value counts. If the first row looks like a header, the toggle item says so, but it stays a value until you choose otherwise.
+- When Paste IN leaves out a header because you asked it to, the confirmation message names it.
+- Pressing Escape at any picker or the column-name prompt cancels the command. Nothing is inserted and the clipboard is unchanged.
+
+---
+
+## Re-formatting an Existing IN Clause
+
+Paste IN, Paste Column and Copy as IN recognise an existing `IN (...)` or `NOT IN (...)` clause, including one this extension generated over several lines, and rebuild it with your current formatting settings. Each value keeps its SQL type: `'123'` stays text, `'NULL'` and `''` stay text strings, `' ABC '` keeps its spaces, and only an unquoted `NULL` is treated as SQL `NULL`. Paste Special's **Force Text** and **Force Number** still apply if you choose them.
+
+What can be rebuilt (also applies to **Explode IN Clause to Lines**):
+
+- One `[column] [NOT] IN (...)` list, optionally followed by `;`. The column may be qualified or quoted, such as `dbo.[Order Lines].LineId`.
+- Values that are quoted strings (`'O''Reilly'`), numbers (`42`, `-1.5`, `1e3`) or `NULL`.
+
+Anything else is rejected with a message saying why, and your selection and clipboard are left exactly as they were. That includes compound conditions such as `IN (1,2) OR id IN (3,4)`, anything after the closing parenthesis, unquoted names, expressions, function calls, subqueries and prefixed strings such as `N'abc'`.
+
+---
+
+## SQL Dialect Notes
+
+- String values are written as standard SQL string literals, with apostrophes doubled (`O'Reilly` becomes `'O''Reilly'`). This works in SQL Server, PostgreSQL, Oracle, SQLite and MySQL. In MySQL, a backslash inside a value is an escape character unless the `NO_BACKSLASH_ESCAPES` SQL mode is on, so check values that contain `\`.
+- Column names must be valid SQL identifiers: plain (`customer_id`), qualified (`dbo.Customer.CustomerID`) or quoted (`"Product Name"`, `[Product Name]`, `` `Product Name` ``). Quoted names may contain their escaped closing character, such as `[Odd]]Name]`.
+  - A copied header that isn't a valid identifier, such as `Product Name`, is offered already quoted in the column-name prompt: `[Product Name]` in SQL Server editors, `` `Product Name` `` in MySQL, BigQuery and Spark editors, and `"Product Name"` elsewhere. You can edit it before accepting.
+  - The prompt won't accept an invalid name and suggests a quoted version instead. Leave it empty for no column name.
+  - An invalid `inQueryGenerator.defaultColumnName` setting is ignored with a warning instead of being inserted.
 
 ## Data Type Override ✨ Introduced in v0.14.0
 
@@ -148,7 +199,7 @@ You can disable telemetry at any time via `inQueryGenerator.telemetry.enabled`. 
 
 - **Global Setting:**  
   - `inQueryGenerator.distinctValues` (default: true): Remove duplicate values before generating statements.
-  - `inQueryGenerator.distinctCaseSensitive`: Treat values as distinct if their case differs.
+  - `inQueryGenerator.distinctCaseSensitive` (default: true since 0.16.5): Keep values that differ only in case, such as `ABC123` and `abc123`. Turn it off to collapse them, for example for a case-insensitive SQL Server collation.
   - `inQueryGenerator.distinctTrimWhitespace`: Ignore leading/trailing whitespace when deduplicating.
 
 - **Per-Use Override:**  
@@ -170,7 +221,7 @@ You can disable telemetry at any time via `inQueryGenerator.telemetry.enabled`. 
 ## Get Started Walkthrough
 
 - The extension contributes a **Get Started With SQL IN Clause Generator** walkthrough in VS Code's **Get Started** view.
-- It highlights the main workflows: Paste Special generation, reversing an existing clause back to lines, and building a clause from tabular data.
+- It highlights the main workflows: Paste Special generation, how the first row is handled, reversing an existing clause back to lines, and building a clause from tabular data.
 
 ---
 
@@ -178,19 +229,20 @@ You can disable telemetry at any time via `inQueryGenerator.telemetry.enabled`. 
 
 This extension contributes the following settings:
 
-- `inQueryGenerator.telemetry.enabled`: Enable or disable telemetry data collection for SQL IN Clause Generator. If disabled, no usage data will be sent.
+- `inQueryGenerator.telemetry.enabled`: Enable or disable telemetry data collection for SQL IN Clause Generator. When disabled, no usage data is collected, stored or sent, and anything not yet sent is deleted. This is a user-level setting: workspace settings cannot change it.
 - `inQueryGenerator.splitOnWhitespace`: Split values on whitespace when generating IN statements.
 - `inQueryGenerator.useNotIn`: Generate NOT IN statements instead of IN statements.
 - `inQueryGenerator.defaultColumnName`: Default column name to use in the IN clause.
 - `inQueryGenerator.detectDataTypes`: Automatically detect and format dates, GUIDs, and numeric values.
-- `inQueryGenerator.alwaysShowPreview`: Always show a preview of the generated IN statement before inserting or copying.
+- `inQueryGenerator.alwaysShowPreview`: Show a preview (insert, copy or cancel) before applying the result of **Copy as IN Statement** and **Process Table Data**. The Paste commands always insert directly.
 - `inQueryGenerator.formatOptions`: Formatting options for IN statements:
   - `oneValuePerLine`: Put each value on a separate line.
-  - `maxValuesPerLine`: Maximum number of values per line when not using oneValuePerLine.
-  - `indentSize`: Number of spaces to use for indentation in multi-line format.
-- `inQueryGenerator.statusBarActions`: Status bar mode. Use `["dropdown"]` for the default menu, or put a command ID first to pin that action. If you provide multiple command IDs, only the first is currently used.
+  - `maxValuesPerLine`: Maximum number of values per line when not using oneValuePerLine (0 = no limit, maximum 1000).
+  - `indentSize`: Number of spaces to use for indentation in multi-line format (0 to 16).
+- `inQueryGenerator.statusBarActions`: Status bar mode. Use `["dropdown"]` for the default menu, or put one of this extension's command IDs first to pin that action. Any other value falls back to the dropdown. If you provide multiple command IDs, only the first is used.
 - `inQueryGenerator.distinctValues`: Remove duplicate values before generating statements.
-- `inQueryGenerator.distinctCaseSensitive`: Case sensitivity for deduplication.
+- `inQueryGenerator.distinctCaseSensitive` (default: true): Treat values that differ only in case as distinct when deduplicating.
+- `inQueryGenerator.defaultColumnName` must be a valid SQL identifier; an invalid value is ignored with a warning.
 - `inQueryGenerator.distinctTrimWhitespace`: Ignore whitespace when deduplicating.
 - `inQueryGenerator.globalKeybindings`: Enable shortcuts in all file types instead of only SQL-family editors.
 
@@ -245,6 +297,8 @@ IN ('A', 'B', 'C')
 
 > Message: "2 duplicates removed."
 
+With the default case-sensitive comparison, `A` and `a` would both be kept.
+
 **Output (Distinct OFF):**
 
 ```sql
@@ -297,7 +351,7 @@ Asset_Number IN (1336, 138804, 8869)
 
 ## Best Practices & Tips
 
-- **Copy with headers** for best results when using column-based features.
+- **Copy with headers** for best results when using column-based features. Paste Column always treats the first row as the header.
 - Use the **Paste Special In Statement** for advanced options and deduplication control.
 - When headerless pasted data is detected as multi-column, you can choose **Each line as one value** to ignore commas inside copied result rows, or **All values (flatten every field into the list)** to turn wrapped records into one flat value list.
 - If you are generating a `NOT IN` clause, leave blank rows out of the source data where possible; the extension will drop them and warn when needed.
@@ -308,7 +362,9 @@ Asset_Number IN (1336, 138804, 8869)
 
 ## Troubleshooting
 
-- If you see "Clipboard data does not appear to be tabular with headers," ensure you copied both the header and data rows.
+- If Paste Column says there are no values below the header, the clipboard has only one row. Use Paste IN for a plain list, or set **First row: data** in Paste Special.
+- If Process Table Data asks for a header row, select the header row and at least one data row of a table with two or more columns.
+- If a header ended up in your IN list, you used Paste IN, which keeps every value. Use Paste Column, or set **First row: header** in Paste Special.
 - Commas inside parentheses are treated as part of the value during comma-delimited parsing, which improves handling for descriptions such as `Fixed plant (electrical, mechanical)`.
 - If you copied a single SQL result column whose values themselves contain commas, choose **Each line as one value** in the headerless picker. Clipboard text does not preserve the original result-grid column metadata.
 - For large datasets, the extension will warn you if processing may take time.
@@ -326,6 +382,27 @@ Asset_Number IN (1336, 138804, 8869)
 ---
 
 ## Changelog
+
+### Version 0.16.5 - December 2026
+
+#### Behaviour changes
+
+- **De-duplication is case-sensitive by default.** `inQueryGenerator.distinctCaseSensitive` now defaults to `true`, so `ABC123` and `abc123` are both kept. Earlier versions collapsed them. Set it to `false` to restore the previous behaviour, for example for case-insensitive SQL Server collations.
+- **First row handling is now predictable.** Paste IN/NOT IN keep every value, including the first row. Earlier versions could silently drop a first value such as `A123` because it looked like a header. Paste Column and Process Table Data always treat the first row as the header. Paste Special adds a per-run **First row** modifier, and the multi-column picker has a header toggle that updates labels and counts.
+
+#### Fixes and hardening
+
+- Re-formatting an existing `IN (...)` clause keeps each value's SQL type, so `'123'`, `'NULL'`, `''` and `' ABC '` are no longer changed to `123`, `NULL`, `NULL` and `'ABC'`. Multi-line clauses, including the extension's own output, are no longer split as CSV.
+- Escape at the column-name prompt now cancels instead of inserting with the suggested name. Cancelling a Copy as IN preview no longer reports success, and a rejected editor edit is reported as an error.
+- Quoted CSV values such as `"Smith, Jane"` stay whole in mixed lists.
+- Process Table Data picks the right column when two headers have the same name.
+- Explode IN Clause to Lines no longer deletes the selection for an empty `IN ()`.
+- Existing clauses are parsed strictly: only quoted strings, numbers and `NULL` in a single `IN (...)` list. Compound conditions such as `IN (1,2) OR id IN (3,4)` were previously read as one list of three values; they, expressions and unquoted names are now rejected with a reason, without changing the selection or clipboard.
+- Column names are validated everywhere: copied headers are offered quoted for the editor's dialect, the prompt blocks invalid names, and an invalid `defaultColumnName` setting is ignored with a warning. Qualified and quoted identifiers are supported.
+- Telemetry: turning it off now stops collection immediately and deletes anything not yet sent, including a batch that fails after you opt out. The setting is user-level, so workspace settings cannot override it.
+- `statusBarActions` only accepts this extension's commands; anything else shows the default dropdown.
+- `formatOptions` values are checked and kept within safe limits.
+- The rating prompt no longer keeps the command that triggered it waiting.
 
 ### Version 0.16.4 - July 2026
 

@@ -48,12 +48,16 @@ CLAUDE.md
 # Package lock (not needed in extension)
 package-lock.json
 
-# Stale tsc output (esbuild bundles everything into out/extension.js)
-out/pure.js
-out/pure.js.map
-out/telemetry/**
-out/utils/**
-out/test/**
+# Compiled output: esbuild bundles everything into out/extension.js. Exclude all other tsc output
+# (module files, tests, source maps) so stale modules never ship.
+out/**
+!out/extension.js
 
-# Source maps (not needed in production package)
-out/**/*.map
+# Internal docs and previously built packages. The privacy statement ships so the README link works offline.
+docs/**
+!docs/PrivacyStatement.md
+*.vsix
+
+# Local tool state that must never ship (session logs, memory caches)
+.remember/**
+.claude-mem/**

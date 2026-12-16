@@ -55,7 +55,7 @@ describe('Extension Host Tests', () => {
     }
 
     async function withWindowMethodOverride<T>(
-        methodName: 'showQuickPick' | 'showInputBox' | 'showWarningMessage',
+        methodName: 'showQuickPick' | 'showInputBox' | 'showWarningMessage' | 'showInformationMessage',
         replacement: T,
         run: () => Promise<void>
     ): Promise<void> {
@@ -292,7 +292,8 @@ describe('Extension Host Tests', () => {
 
             await withWindowMethodOverride(
                 'showInputBox',
-                async () => undefined,
+                // Accept the suggested name (Enter). Escape now cancels; see the cancellation tests.
+                async (options?: vscode.InputBoxOptions) => options?.value,
                 async () => {
                     await vscode.commands.executeCommand('extension.pasteColumnInStatement');
                 }
@@ -300,7 +301,8 @@ describe('Extension Host Tests', () => {
 
             await waitForDocumentText(
                 editor.document,
-                "Product Name IN ('iPhone 13, 128GB', 'Samsung Galaxy, S22')"
+                // The header is not a valid identifier, so the prompt offers it quoted.
+                "\"Product Name\" IN ('iPhone 13, 128GB', 'Samsung Galaxy, S22')"
             );
         });
     });
@@ -430,7 +432,8 @@ describe('Extension Host Tests', () => {
 
             await withWindowMethodOverride(
                 'showQuickPick',
-                async () => 'Asset_Number',
+                async (items: readonly unknown[]) =>
+                    (items as Array<{ label?: string }>).find(item => item.label === 'Asset_Number'),
                 async () => {
                     await withWindowMethodOverride(
                         'showInputBox',
@@ -483,5 +486,379 @@ describe('Extension Host Tests', () => {
 
         assert.strictEqual(editor.document.getText(), 'alpha\nbeta');
         assert.deepStrictEqual(warnings, ['Selection is not a valid SQL IN/NOT IN clause.']);
+    });
+
+    describe('first-row header policy (end to end)', () => {
+        async function pasteInto(command: string, clipboardText: string, acceptColumnName = true): Promise<vscode.TextEditor> {
+            const editor = await openEditor();
+            await vscode.env.clipboard.writeText(clipboardText);
+            await withWindowMethodOverride(
+                'showInputBox',
+                async (options?: vscode.InputBoxOptions) => acceptColumnName ? options?.value : undefined,
+                async () => {
+                    await vscode.commands.executeCommand(command);
+                }
+            );
+            return editor;
+        }
+
+        it('direct paste keeps A123 above numbers', async () => {
+            await activateExtension();
+            await withConfigOverrides({ splitOnWhitespace: false, distinctValues: false }, async () => {
+                const editor = await pasteInto('extension.pasteAsInStatementDirect', 'A123\n456\n789');
+                await waitForDocumentText(editor.document, "IN ('A123', 456, 789)");
+            });
+        });
+
+        it('direct paste keeps ID, WA, OR', async () => {
+            await activateExtension();
+            await withConfigOverrides({ splitOnWhitespace: false, distinctValues: false }, async () => {
+                const editor = await pasteInto('extension.pasteAsInStatementDirect', 'ID\nWA\nOR');
+                await waitForDocumentText(editor.document, "IN ('ID', 'WA', 'OR')");
+            });
+        });
+
+        it('OrderNumber is a value for direct paste and the column name for column paste', async () => {
+            await activateExtension();
+            await withConfigOverrides({ splitOnWhitespace: false, distinctValues: false }, async () => {
+                const direct = await pasteInto('extension.pasteAsInStatementDirect', 'OrderNumber\n123\n456');
+                await waitForDocumentText(direct.document, "IN ('OrderNumber', 123, 456)");
+
+                const column = await pasteInto('extension.pasteColumnInStatement', 'OrderNumber\n123\n456');
+                await waitForDocumentText(column.document, 'OrderNumber IN (123, 456)');
+            });
+        });
+
+        it('SKU is the header for column paste and for Paste Special with "First row: header"', async () => {
+            await activateExtension();
+            await withConfigOverrides({ splitOnWhitespace: false, distinctValues: false }, async () => {
+                const column = await pasteInto('extension.pasteColumnNotInStatement', 'SKU\nABC123\nDEF456');
+                await waitForDocumentText(column.document, "SKU NOT IN ('ABC123', 'DEF456')");
+
+                const editor = await openEditor();
+                await vscode.env.clipboard.writeText('SKU\nABC123\nDEF456');
+                let stageOnePrompts = 0;
+                await withWindowMethodOverride(
+                    'showQuickPick',
+                    async (items: readonly unknown[]) => {
+                        const options = items as Array<{ label?: string; itemType?: string; command?: string; value?: string }>;
+                        if (options.some(option => option.itemType === 'header_modifier')) {
+                            stageOnePrompts++;
+                            // First pass: cycle "action default" -> "header". Second pass: choose Paste IN.
+                            return stageOnePrompts === 1
+                                ? options.find(option => option.itemType === 'header_modifier')
+                                : options.find(option => option.command === 'extension.pasteAsInStatementDirect');
+                        }
+                        return options.find(option => option.value === 'auto');
+                    },
+                    async () => {
+                        await vscode.commands.executeCommand('extension.pasteSpecialInStatement');
+                    }
+                );
+                await waitForDocumentText(editor.document, "IN ('ABC123', 'DEF456')");
+            });
+        });
+
+        it('batch processing assumes a header row and resolves duplicate header names by position', async () => {
+            await activateExtension();
+            await withConfigOverrides({ alwaysShowPreview: false, distinctValues: false, defaultColumnName: '' }, async () => {
+                const editor = await openEditor('ID\tID\n1\tA\n2\tB');
+                editor.selection = new vscode.Selection(0, 0, 2, editor.document.lineAt(2).text.length);
+
+                await withWindowMethodOverride(
+                    'showQuickPick',
+                    async (items: readonly unknown[]) => (items as Array<{ index?: number }>).find(item => item.index === 1),
+                    async () => {
+                        await withWindowMethodOverride(
+                            'showInputBox',
+                            async (options?: vscode.InputBoxOptions) => options?.value,
+                            async () => {
+                                await vscode.commands.executeCommand('extension.batchProcessInStatement');
+                            }
+                        );
+                    }
+                );
+
+                await waitForDocumentText(editor.document, "ID IN ('A', 'B')");
+            });
+        });
+    });
+
+    describe('cancellation leaves the editor and clipboard untouched', () => {
+        const originalText = 'keep me';
+        const clipboardSentinel = 'customer_id\n1\n2';
+
+        async function openSelectedEditor(): Promise<vscode.TextEditor> {
+            const editor = await openEditor(originalText);
+            editor.selection = new vscode.Selection(0, 0, 0, originalText.length);
+            return editor;
+        }
+
+        async function assertUntouched(editor: vscode.TextEditor): Promise<void> {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            assert.strictEqual(editor.document.getText(), originalText);
+            assert.strictEqual(await vscode.env.clipboard.readText(), clipboardSentinel);
+        }
+
+        it('Escape at the Paste Column name prompt does not replace the selection', async () => {
+            await activateExtension();
+            await withConfigOverrides({ distinctValues: false }, async () => {
+                const editor = await openSelectedEditor();
+                await vscode.env.clipboard.writeText(clipboardSentinel);
+                await withWindowMethodOverride('showInputBox', async () => undefined, async () => {
+                    await vscode.commands.executeCommand('extension.pasteColumnInStatement');
+                });
+                await assertUntouched(editor);
+            });
+        });
+
+        it('dismissing the column picker in direct paste and column paste changes nothing', async () => {
+            await activateExtension();
+            await withConfigOverrides({ distinctValues: false }, async () => {
+                const editor = await openSelectedEditor();
+                const tabular = 'a\tb\n1\t2';
+                await vscode.env.clipboard.writeText(tabular);
+                await withWindowMethodOverride('showQuickPick', async () => undefined, async () => {
+                    await vscode.commands.executeCommand('extension.pasteAsInStatementDirect');
+                    await vscode.commands.executeCommand('extension.pasteColumnInStatement');
+                });
+                await new Promise(resolve => setTimeout(resolve, 100));
+                assert.strictEqual(editor.document.getText(), originalText);
+                assert.strictEqual(await vscode.env.clipboard.readText(), tabular);
+            });
+        });
+
+        it('cancelling Paste Special at either stage changes nothing', async () => {
+            await activateExtension();
+            const editor = await openSelectedEditor();
+            await vscode.env.clipboard.writeText(clipboardSentinel);
+
+            await withWindowMethodOverride('showQuickPick', async () => undefined, async () => {
+                await vscode.commands.executeCommand('extension.pasteSpecialInStatement');
+            });
+            await withWindowMethodOverride(
+                'showQuickPick',
+                async (items: readonly unknown[]) => {
+                    const options = items as Array<{ itemType?: string; command?: string }>;
+                    return options.find(option => option.command === 'extension.pasteAsInStatementDirect');
+                },
+                async () => {
+                    await vscode.commands.executeCommand('extension.pasteSpecialInStatement');
+                }
+            );
+            await assertUntouched(editor);
+        });
+
+        it('cancelling the Copy as IN preview neither copies nor reports success', async () => {
+            await activateExtension();
+            await withConfigOverrides({ alwaysShowPreview: true, distinctValues: false }, async () => {
+                const editor = await openSelectedEditor();
+                await vscode.env.clipboard.writeText(clipboardSentinel);
+                const infoMessages: string[] = [];
+
+                await withWindowMethodOverride('showQuickPick', async () => 'Cancel', async () => {
+                    await withWindowMethodOverride(
+                        'showInformationMessage',
+                        async (message: string) => {
+                            infoMessages.push(message);
+                            return undefined;
+                        },
+                        async () => {
+                            await vscode.commands.executeCommand('extension.copyAsInStatement');
+                        }
+                    );
+                });
+
+                await assertUntouched(editor);
+                assert.deepStrictEqual(infoMessages, []);
+            });
+        });
+
+        it('exploding an empty IN () warns instead of deleting the selection', async () => {
+            await activateExtension();
+            const editor = await openEditor('id IN ()');
+            editor.selection = new vscode.Selection(0, 0, 0, 8);
+            const warnings: string[] = [];
+
+            await withWindowMethodOverride(
+                'showWarningMessage',
+                async (message: string) => {
+                    warnings.push(message);
+                    return undefined;
+                },
+                async () => {
+                    await vscode.commands.executeCommand('extension.explodeInClauseToLines');
+                }
+            );
+
+            assert.strictEqual(editor.document.getText(), 'id IN ()');
+            assert.deepStrictEqual(warnings, ['The selected IN/NOT IN clause has no values to explode.']);
+        });
+    });
+
+    describe('existing SQL clauses keep their literal types', () => {
+        it('Copy as IN regenerates quoted numbers, quoted NULL and empty strings unchanged', async () => {
+            await activateExtension();
+            await withConfigOverrides({ alwaysShowPreview: false, distinctValues: false, useNotIn: false }, async () => {
+                const sql = "IN ('123', 'NULL', '', ' ABC ', NULL)";
+                const editor = await openEditor(sql);
+                editor.selection = new vscode.Selection(0, 0, 0, sql.length);
+
+                await vscode.commands.executeCommand('extension.copyAsInStatement');
+
+                assert.strictEqual(await vscode.env.clipboard.readText(), sql);
+            });
+        });
+
+        it('direct paste of a multi-line generated clause round-trips instead of being split as CSV', async () => {
+            await activateExtension();
+            await withConfigOverrides({ splitOnWhitespace: false, distinctValues: false }, async () => {
+                const editor = await openEditor();
+                await vscode.env.clipboard.writeText("id IN (\n    1,\n    2,\n    3,\n    4,\n    5,\n    6,\n    7,\n    8,\n    9,\n    '10'\n)");
+
+                await vscode.commands.executeCommand('extension.pasteAsInStatementDirect');
+
+                const eol = editor.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+                await waitForDocumentText(editor.document, `IN (${eol}    1, 2, 3, 4, 5,${eol}    6, 7, 8, 9, '10'${eol})`);
+            });
+        });
+    });
+
+    describe('unsupported SQL is rejected without changing anything', () => {
+        const compound = 'IN (1,2) OR id IN (3,4)';
+        const sentinel = 'clipboard sentinel';
+
+        async function captureWarnings(run: () => Promise<void>): Promise<string[]> {
+            const warnings: string[] = [];
+            await withWindowMethodOverride(
+                'showWarningMessage',
+                async (message: string) => {
+                    warnings.push(message);
+                    return undefined;
+                },
+                run
+            );
+            return warnings;
+        }
+
+        it('Copy as IN and Explode leave a compound predicate selection and the clipboard untouched', async () => {
+            await activateExtension();
+            await withConfigOverrides({ alwaysShowPreview: false }, async () => {
+                const editor = await openEditor(compound);
+                editor.selection = new vscode.Selection(0, 0, 0, compound.length);
+                await vscode.env.clipboard.writeText(sentinel);
+
+                const warnings = await captureWarnings(async () => {
+                    await vscode.commands.executeCommand('extension.copyAsInStatement');
+                    await vscode.commands.executeCommand('extension.explodeInClauseToLines');
+                });
+
+                assert.strictEqual(editor.document.getText(), compound);
+                assert.strictEqual(await vscode.env.clipboard.readText(), sentinel);
+                assert.strictEqual(warnings.length, 2);
+                assert.ok(warnings.every(message => message.includes('only a single IN (...) list can be rebuilt')), warnings.join(' | '));
+            });
+        });
+
+        it('direct paste and column paste of an unsupported clause insert nothing and keep the clipboard', async () => {
+            await activateExtension();
+            const unsupported = 'customer_id IN (abc, 2)';
+            const editor = await openEditor('keep me');
+            editor.selection = new vscode.Selection(0, 0, 0, 7);
+            await vscode.env.clipboard.writeText(unsupported);
+
+            const warnings = await captureWarnings(async () => {
+                await vscode.commands.executeCommand('extension.pasteAsInStatementDirect');
+                await vscode.commands.executeCommand('extension.pasteColumnNotInStatement');
+            });
+
+            assert.strictEqual(editor.document.getText(), 'keep me');
+            assert.strictEqual(await vscode.env.clipboard.readText(), unsupported);
+            assert.strictEqual(warnings.length, 2);
+            assert.ok(warnings.every(message => message.includes('abc is not a quoted string, number or NULL')), warnings.join(' | '));
+        });
+    });
+
+    describe('column-name validation', () => {
+        it('an invalid defaultColumnName is not inserted and the user is warned', async () => {
+            await activateExtension();
+            await withConfigOverrides({ defaultColumnName: 'Product Name', splitOnWhitespace: false, distinctValues: false }, async () => {
+                const editor = await openEditor();
+                await vscode.env.clipboard.writeText('1\n2');
+                const warnings: string[] = [];
+
+                await withWindowMethodOverride(
+                    'showWarningMessage',
+                    async (message: string) => {
+                        warnings.push(message);
+                        return undefined;
+                    },
+                    async () => {
+                        await vscode.commands.executeCommand('extension.pasteAsInStatementDirect');
+                    }
+                );
+
+                await waitForDocumentText(editor.document, 'IN (1, 2)');
+                assert.ok(warnings.some(message => message.includes('defaultColumnName') && message.includes('"Product Name"')), warnings.join(' | '));
+            });
+        });
+
+        it('a valid qualified defaultColumnName is used', async () => {
+            await activateExtension();
+            await withConfigOverrides({ defaultColumnName: 'dbo.[Order Lines].LineId', splitOnWhitespace: false, distinctValues: false }, async () => {
+                const editor = await openEditor();
+                await vscode.env.clipboard.writeText('1\n2');
+                await vscode.commands.executeCommand('extension.pasteAsInStatementDirect');
+                await waitForDocumentText(editor.document, 'dbo.[Order Lines].LineId IN (1, 2)');
+            });
+        });
+
+        it('the column-name prompt blocks invalid names and accepts quoted or qualified ones', async () => {
+            await activateExtension();
+            await withConfigOverrides({ distinctValues: false }, async () => {
+                const editor = await openEditor();
+                await vscode.env.clipboard.writeText('SKU\nA1');
+                let validationResults: Array<string | vscode.InputBoxValidationMessage | undefined | null> = [];
+
+                await withWindowMethodOverride(
+                    'showInputBox',
+                    async (options?: vscode.InputBoxOptions) => {
+                        const validate = options?.validateInput;
+                        assert.ok(validate, 'the prompt should validate input');
+                        validationResults = await Promise.all(
+                            ['Product Name', "x) OR 1=1 --", '"Product Name"', 'dbo.Customer.CustomerID', ''].map(
+                                async value => await validate(value)
+                            )
+                        );
+                        return 'dbo.Product.SKU';
+                    },
+                    async () => {
+                        await vscode.commands.executeCommand('extension.pasteColumnInStatement');
+                    }
+                );
+
+                const [spaced, injected, quoted, qualified, empty] = validationResults;
+                for (const blocked of [spaced, injected]) {
+                    assert.ok(blocked && typeof blocked === 'object');
+                    assert.strictEqual(blocked.severity, vscode.InputBoxValidationSeverity.Error);
+                }
+                assert.strictEqual(quoted, undefined);
+                assert.strictEqual(qualified, undefined);
+                assert.strictEqual(empty, undefined);
+                await waitForDocumentText(editor.document, "dbo.Product.SKU IN ('A1')");
+            });
+        });
+    });
+
+    describe('deduplication default', () => {
+        it('keeps values that differ only in case when distinctCaseSensitive is not set', async () => {
+            await activateExtension();
+            await withConfigOverrides({ distinctValues: true, distinctCaseSensitive: undefined, splitOnWhitespace: false }, async () => {
+                const editor = await openEditor();
+                await vscode.env.clipboard.writeText('ABC123\nabc123\nABC123');
+                await vscode.commands.executeCommand('extension.pasteAsInStatementDirect');
+                await waitForDocumentText(editor.document, "IN ('ABC123', 'abc123')");
+            });
+        });
     });
 });
